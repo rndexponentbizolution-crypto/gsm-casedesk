@@ -126,6 +126,15 @@ const asArray = (value: unknown): Obj[] =>
 export type OutboundPayload =
   | { kind: 'text'; to: string; body: string; interactive?: InteractiveList }
   | {
+      kind: 'template';
+      to: string;
+      name: string;
+      language: string;
+      /** Body variables in template order; `key` is the placeholder name or number. */
+      params: Array<{ key: string; value: string }>;
+      named: boolean;
+    }
+  | {
       kind: 'media';
       to: string;
       mediaType: 'image' | 'document' | 'audio' | 'video';
@@ -189,6 +198,128 @@ export function textMessage(payload: Extract<OutboundPayload, { kind: 'text' }>)
   };
 }
 
+// ---------- message templates ----------
+
+/**
+ * An approved WhatsApp message template, the only kind of message Meta accepts
+ * more than 24 hours after the field agent last wrote.
+ */
+export interface WhatsAppTemplate {
+  name: string;
+  language: string;
+  category: string;
+  header: string | null;
+  body: string;
+  footer: string | null;
+  /** Body placeholders in the order they first appear: "1", "2"... or names. */
+  params: string[];
+  named: boolean;
+  /** False when the template needs something CaseDesk can't supply yet. */
+  sendable: boolean;
+  reason: string | null;
+}
+
+const PLACEHOLDER = /\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g;
+
+const placeholders = (text: string) => [
+  ...new Set([...text.matchAll(PLACEHOLDER)].map((match) => match[1])),
+];
+
+/** Reads Meta's template objects; keeps APPROVED ones, marking those CaseDesk can't fill. */
+export function parseTemplates(data: unknown): WhatsAppTemplate[] {
+  const templates: WhatsAppTemplate[] = [];
+  for (const item of asArray(data)) {
+    if (item?.status !== 'APPROVED' || typeof item?.name !== 'string') continue;
+    const components = asArray(item.components);
+    const find = (type: string) =>
+      components.find((component) => component?.type === type);
+    const header = find('HEADER');
+    const body = find('BODY');
+    const footer = find('FOOTER');
+    const problems: string[] = [];
+    if (header && header.format !== 'TEXT')
+      problems.push(`${String(header.format).toLowerCase()} header`);
+    if (
+      header?.format === 'TEXT' &&
+      placeholders(String(header.text ?? '')).length
+    )
+      problems.push('header variable');
+    for (const button of asArray(find('BUTTONS')?.buttons)) {
+      if (
+        button?.type === 'URL' &&
+        placeholders(String(button.url ?? '')).length
+      )
+        problems.push('link button variable');
+      else if (!['QUICK_REPLY', 'PHONE_NUMBER', 'URL'].includes(button?.type))
+        problems.push(
+          `${String(button?.type).toLowerCase().replace(/_/g, ' ')} button`,
+        );
+    }
+    if (typeof body?.text !== 'string') problems.push('no body text');
+    const text = typeof body?.text === 'string' ? body.text : '';
+    templates.push({
+      name: item.name,
+      language: String(item.language ?? ''),
+      category: String(item.category ?? ''),
+      header: header?.format === 'TEXT' ? String(header.text ?? '') : null,
+      body: text,
+      footer: typeof footer?.text === 'string' ? footer.text : null,
+      params: placeholders(text),
+      named: item.parameter_format === 'NAMED',
+      sendable: problems.length === 0,
+      reason: problems.length
+        ? `CaseDesk can't send templates with a ${[...new Set(problems)].join(', ')} yet`
+        : null,
+    });
+  }
+  return templates.sort(
+    (a, b) =>
+      a.name.localeCompare(b.name) || a.language.localeCompare(b.language),
+  );
+}
+
+/** The text the field agent will see, for the conversation record. */
+export function renderTemplate(template: WhatsAppTemplate, values: string[]) {
+  const fill = (text: string) =>
+    text.replace(PLACEHOLDER, (whole, key: string) => {
+      const index = template.params.indexOf(key);
+      return index >= 0 ? (values[index] ?? whole) : whole;
+    });
+  return [template.header, fill(template.body), template.footer]
+    .filter((part) => part)
+    .join('\n\n');
+}
+
+/** Builds the Graph API body for a template message. */
+export function templateMessage(
+  payload: Extract<OutboundPayload, { kind: 'template' }>,
+) {
+  return {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to: payload.to.replace(/\D/g, ''),
+    type: 'template',
+    template: {
+      name: payload.name,
+      language: { code: payload.language },
+      ...(payload.params.length
+        ? {
+            components: [
+              {
+                type: 'body',
+                parameters: payload.params.map((param) => ({
+                  type: 'text',
+                  ...(payload.named ? { parameter_name: param.key } : {}),
+                  text: param.value,
+                })),
+              },
+            ],
+          }
+        : {}),
+    },
+  };
+}
+
 /** Thin client for the Graph API calls CaseDesk makes. */
 export class MetaClient {
   constructor(
@@ -220,8 +351,12 @@ export class MetaClient {
     }
     if (!response.ok) {
       const error = (body.error ?? {}) as Obj;
+      const hint =
+        error.code === 131047
+          ? ' (more than 24 hours since the field agent last wrote: send an approved template instead)'
+          : '';
       throw new MetaError(
-        `Meta API ${response.status}: ${error.message ?? body.raw ?? 'request failed'}`,
+        `Meta API ${response.status}: ${error.message ?? body.raw ?? 'request failed'}${hint}`,
         response.status,
         typeof error.code === 'number' ? error.code : undefined,
       );
@@ -239,6 +374,52 @@ export class MetaClient {
     const id = (body.messages as Obj[] | undefined)?.[0]?.id;
     if (typeof id !== 'string') throw new MetaError('Meta returned no message id', 502);
     return id;
+  }
+
+  /**
+   * Blocks (or, with unblock, unblocks) a WhatsApp user from messaging our number.
+   * Meta only allows blocking someone who wrote in the last 24 hours.
+   */
+  async blockUser(phone: string, unblock = false) {
+    const body = await this.call(`${this.phoneNumberId}/block_users`, {
+      method: unblock ? 'DELETE' : 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        block_users: [{ user: phone.replace(/\D/g, '') }],
+      }),
+    });
+    const failed = asArray(
+      (body.block_users as Obj | undefined)?.failed_users,
+    ) as Obj[];
+    if (failed.length) {
+      const detail = asArray(failed[0].errors)[0] as Obj | undefined;
+      throw new MetaError(
+        `Meta could not ${unblock ? 'unblock' : 'block'} the number: ${detail?.message ?? 'unknown reason'}`,
+        400,
+        typeof detail?.code === 'number' ? detail.code : undefined,
+      );
+    }
+  }
+
+  /** All templates on the WhatsApp Business Account, following Meta's paging. */
+  async listTemplates(wabaId: string): Promise<WhatsAppTemplate[]> {
+    const items: unknown[] = [];
+    let after: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const query = new URLSearchParams({
+        fields: 'name,language,status,category,components,parameter_format',
+        limit: '100',
+      });
+      if (after) query.set('after', after);
+      const body = await this.call(`${wabaId}/message_templates?${query}`, {
+        method: 'GET',
+      });
+      items.push(...asArray(body.data));
+      after = (body.paging as Obj | undefined)?.cursors?.after;
+      if (!(body.paging as Obj | undefined)?.next || !after) break;
+    }
+    return parseTemplates(items);
   }
 
   /** Uploads a file to Meta and returns its media id (valid for 30 days). */

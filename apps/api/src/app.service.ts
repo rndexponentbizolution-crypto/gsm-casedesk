@@ -42,9 +42,15 @@ import {
 } from './responses';
 import { SERVABLE, ScannerService, type ScanStatus } from './scanner';
 import { StorageService } from './storage';
-import type { OutboundPayload } from './whatsapp';
+import {
+  type OutboundPayload,
+  renderTemplate,
+  type WhatsAppTemplate,
+} from './whatsapp';
 
 const DEFAULT_TEAM = 'Zambia Field Support';
+/** WhatsApp's customer-service window: free-form replies only within 24h of the agent's last message. */
+export const SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const CLOSED_STATES: TicketStatus[] = ['RESOLVED', 'CLOSED'];
 const TX_OPTIONS = { timeout: 20000, maxWait: 10000 };
 /** Inbound events still unprocessed after this long count as stuck. */
@@ -77,10 +83,14 @@ const ticketInclude = {
     orderBy: { createdAt: 'asc' },
     include: { attachments: { orderBy: { createdAt: 'asc' } } },
   },
-  auditEvents: { orderBy: { createdAt: 'asc' }, include: { actor: true } },
 } satisfies Prisma.TicketInclude;
 
-type TicketRecord = Prisma.TicketGetPayload<{ include: typeof ticketInclude }>;
+type AuditRecord = Prisma.AuditEventGetPayload<{ include: { actor: true } }>;
+// Audit events are loaded separately: AuditEvent.ticketId is not a relation,
+// because audit events outlive tickets deleted by the retention job.
+type TicketRecord = Prisma.TicketGetPayload<{ include: typeof ticketInclude }> & {
+  auditEvents: AuditRecord[];
+};
 
 /** Casework stored in Ticket.details. */
 export interface CaseDetails {
@@ -142,6 +152,8 @@ export interface Ticket {
     simulated: boolean;
     sender: string | null;
     templateId: string | null;
+    /** Approved WhatsApp template sent, as "name (language)". */
+    whatsappTemplate: string | null;
     interactive: unknown;
     mediaType: string | null;
     createdAt: string;
@@ -306,6 +318,7 @@ export class AppService {
         simulated: message.isSimulated,
         sender: message.sender,
         templateId: message.templateId,
+        whatsappTemplate: message.whatsappTemplate,
         interactive: message.interactive,
         mediaType: message.mediaType,
         createdAt: message.createdAt.toISOString(),
@@ -352,8 +365,38 @@ export class AppService {
     return can(actor, 'tickets.view_all') || ticket.assignedUserId === actor.id;
   }
 
-  private async loadTicket(id: string, db: Tx | PrismaService = this.prisma) {
-    return db.ticket.findUnique({ where: { id }, include: ticketInclude });
+  private async loadTicket(
+    id: string,
+    db: Tx | PrismaService = this.prisma,
+  ): Promise<TicketRecord | null> {
+    const record = await db.ticket.findUnique({
+      where: { id },
+      include: ticketInclude,
+    });
+    return record ? (await this.withAudits([record], db))[0] : null;
+  }
+
+  private async withAudits(
+    records: Prisma.TicketGetPayload<{ include: typeof ticketInclude }>[],
+    db: Tx | PrismaService = this.prisma,
+  ): Promise<TicketRecord[]> {
+    const events = records.length
+      ? await db.auditEvent.findMany({
+          where: { ticketId: { in: records.map((record) => record.id) } },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          include: { actor: true },
+        })
+      : [];
+    const byTicket = new Map<string, AuditRecord[]>();
+    for (const event of events) {
+      const list = byTicket.get(event.ticketId!) ?? [];
+      list.push(event);
+      byTicket.set(event.ticketId!, list);
+    }
+    return records.map((record) => ({
+      ...record,
+      auditEvents: byTicket.get(record.id) ?? [],
+    }));
   }
 
   private async loadAuthorised(actor: Access, id: string) {
@@ -384,7 +427,7 @@ export class AppService {
       include: ticketInclude,
       orderBy: { lastMessageAt: 'desc' },
     });
-    return records.map((record) => this.toDto(record));
+    return (await this.withAudits(records)).map((record) => this.toDto(record));
   }
 
   private async backOfficeUsers() {
@@ -578,10 +621,11 @@ export class AppService {
       file?: StoredFile & {
         mediaType: 'image' | 'document' | 'audio' | 'video';
       };
+      whatsappTemplate?: { template: WhatsAppTemplate; values: string[] };
     },
   ) {
     const live = this.live;
-    const { file } = args;
+    const { file, whatsappTemplate: wa } = args;
     const message = await tx.message.create({
       data: {
         ticketId: args.ticketId,
@@ -592,6 +636,9 @@ export class AppService {
         isSimulated: !live,
         sender: args.sender,
         templateId: args.templateId,
+        whatsappTemplate: wa
+          ? `${wa.template.name} (${wa.template.language})`
+          : undefined,
         interactive: args.interactive as Prisma.InputJsonValue | undefined,
         mediaType: file?.mediaType,
         createdAt: args.createdAt,
@@ -613,22 +660,34 @@ export class AppService {
         where: { id: args.conversationId },
         include: { contact: true },
       });
-      const payload: OutboundPayload = file
+      const payload: OutboundPayload = wa
         ? {
-            kind: 'media',
+            kind: 'template',
             to: contact.phone,
-            mediaType: file.mediaType,
-            storageKey: file.storageKey!,
-            mimeType: file.mimeType,
-            filename: file.name,
-            caption: args.body || undefined,
+            name: wa.template.name,
+            language: wa.template.language,
+            named: wa.template.named,
+            params: wa.template.params.map((key, index) => ({
+              key,
+              value: wa.values[index],
+            })),
           }
-        : {
-            kind: 'text',
-            to: contact.phone,
-            body: args.body,
-            interactive: args.interactive,
-          };
+        : file
+          ? {
+              kind: 'media',
+              to: contact.phone,
+              mediaType: file.mediaType,
+              storageKey: file.storageKey!,
+              mimeType: file.mimeType,
+              filename: file.name,
+              caption: args.body || undefined,
+            }
+          : {
+              kind: 'text',
+              to: contact.phone,
+              body: args.body,
+              interactive: args.interactive,
+            };
       await tx.outboundMessageOutbox.create({
         data: {
           messageId: message.id,
@@ -930,6 +989,16 @@ export class AppService {
     stored.storageKey = `attachments/${new Date().toISOString().slice(0, 10)}/${randomUUID()}`;
     await this.storage.put(stored.storageKey, buffer, mimeType);
     return stored;
+  }
+
+  /** Whether a number is on the allowlist (an active registered field agent). */
+  async isAllowed(phone: string) {
+    return Boolean(
+      await this.prisma.fieldAgent.findFirst({
+        where: { phone: { in: phoneForms(phone) }, active: true },
+        select: { id: true },
+      }),
+    );
   }
 
   /** Entry point for every inbound WhatsApp message (simulated or from Meta's webhook). */
@@ -1237,6 +1306,29 @@ export class AppService {
     return status;
   }
 
+  /**
+   * Live, Meta refuses free-form messages more than 24 hours after the field agent
+   * last wrote (error 131047). Refuse them here instead, so staff send a template
+   * rather than finding a failed message later.
+   */
+  private async requireServiceWindow(ticketId: string, agentName: string) {
+    if (!this.live) return;
+    const { conversationId } = await this.prisma.ticket.findUniqueOrThrow({
+      where: { id: ticketId },
+      select: { conversationId: true },
+    });
+    const last = await this.prisma.message.findFirst({
+      where: { conversationId, direction: 'INBOUND' },
+      orderBy: { createdAt: 'desc' },
+      select: { createdAt: true },
+    });
+    if (last && Date.now() - last.createdAt.getTime() < SERVICE_WINDOW_MS)
+      return;
+    throw new BadRequestException(
+      `It's more than 24 hours since ${agentName.split(' ')[0]} last wrote, so WhatsApp only allows an approved template message. Send a template instead.`,
+    );
+  }
+
   async reply(actor: Access,
     id: string,
     text?: string,
@@ -1248,6 +1340,7 @@ export class AppService {
     if (!text?.trim()) throw new BadRequestException('Reply text is required');
     if (CLOSED_STATES.includes(ticket.status))
       throw new BadRequestException('Reopen the case before replying');
+    await this.requireServiceWindow(id, ticket.agent.name);
     const template = templateId ? RESPONSE_BY_ID.get(templateId) : undefined;
     if (templateId && !template)
       throw new BadRequestException(`Unknown response: ${templateId}`);
@@ -1306,6 +1399,74 @@ export class AppService {
     return this.toDto((await this.loadTicket(id))!);
   }
 
+  /**
+   * Sends an approved WhatsApp template (already checked against Meta's list by
+   * TemplatesService). Allowed whether or not the 24-hour window is open; it is the
+   * only way to reach a field agent once it has closed.
+   */
+  async sendTemplate(
+    actor: Access,
+    id: string,
+    template: WhatsAppTemplate,
+    values: string[],
+  ) {
+    const user = actor.id;
+    requirePermission(actor, 'tickets.reply');
+    const ticket = await this.loadAuthorised(actor, id);
+    if (CLOSED_STATES.includes(ticket.status))
+      throw new BadRequestException('Reopen the case before replying');
+    await this.prisma.$transaction(async (tx) => {
+      await this.audits.lock(tx);
+      const now = new Date();
+      const { conversationId } = await tx.ticket.findUniqueOrThrow({
+        where: { id },
+        select: { conversationId: true },
+      });
+      const message = await this.createOutbound(tx, {
+        ticketId: id,
+        conversationId,
+        body: renderTemplate(template, values),
+        sender: user,
+        createdAt: now,
+        whatsappTemplate: { template, values },
+      });
+      const status: TicketStatus =
+        ticket.status === 'ASSIGNED' ? 'IN_PROGRESS' : ticket.status;
+      await tx.ticket.update({
+        where: { id },
+        data: {
+          status,
+          lastMessageAt: now,
+          firstResponseAt: ticket.firstResponseAt ? undefined : now,
+          acknowledgedAt: ticket.acknowledgedAt ? undefined : now,
+        },
+      });
+      await this.recordStatus(
+        tx,
+        id,
+        ticket.status,
+        status,
+        user,
+        'First reply',
+      );
+      await this.audits.record(tx, id, user, 'TEMPLATE_SUBMITTED', {
+        messageId: message.id,
+        template: template.name,
+        language: template.language,
+        simulated: !this.live,
+      });
+      await this.audits.record(
+        tx,
+        id,
+        user,
+        this.live ? 'MESSAGE_QUEUED' : 'MESSAGE_SENT',
+        { provider: this.live ? 'meta' : 'simulation', messageId: message.id },
+      );
+      await this.closeConversationIfDone(tx, conversationId, status);
+    }, TX_OPTIONS);
+    return this.toDto((await this.loadTicket(id))!);
+  }
+
   /** Staff send a file (with an optional caption) to the field agent. */
   async sendMedia(actor: Access,
     id: string,
@@ -1318,6 +1479,7 @@ export class AppService {
     if (!file?.buffer?.length) throw new BadRequestException('A file is required');
     if (CLOSED_STATES.includes(ticket.status))
       throw new BadRequestException('Reopen the case before replying');
+    await this.requireServiceWindow(id, ticket.agent.name);
     const mediaType = SENDABLE_MEDIA[file.mimetype];
     if (!mediaType)
       throw new BadRequestException(

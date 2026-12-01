@@ -134,7 +134,6 @@ model Ticket {
   createdAt   DateTime @default(now())
   assignments TicketAssignment[]
   messages    Message[]
-  auditEvents AuditEvent[]
   statusHistory TicketStatusHistory[]
 
   @@index([status, teamId])
@@ -181,6 +180,8 @@ model Message {
   /// "bot", "system", or the staff member's keycloakId for outbound messages
   sender        String?
   templateId    String?
+  /// Approved WhatsApp template sent (outside the 24-hour window), as "name (language)"
+  whatsappTemplate String?
   /// Interactive payload (list/buttons) sent with the message, or the reply id received
   interactive   Json?
   mediaType     String?
@@ -249,8 +250,9 @@ model AuditEvent {
   id        String @id @default(uuid())
   actorId   String?
   actor     User? @relation(fields: [actorId], references: [id])
+  /// The ticket this is about. Deliberately not a foreign key: audit events outlive
+  /// tickets removed by the retention job, and the hash covers this value.
   ticketId  String?
-  ticket    Ticket? @relation(fields: [ticketId], references: [id])
   eventType String
   correlationId String?
   metadata  Json?
@@ -260,4 +262,41 @@ model AuditEvent {
 
   @@index([ticketId, createdAt])
   @@index([eventType, createdAt])
+}
+
+/// Left behind when the retention job deletes the oldest audit events, so the chain
+/// can still be verified: the first remaining event links to lastHash.
+model AuditCheckpoint {
+  id            String   @id @default(uuid())
+  /// createdAt of the newest deleted event
+  purgedThrough DateTime
+  /// hash of the newest deleted event
+  lastHash      String
+  purgedCount   Int
+  createdAt     DateTime @default(now())
+
+  @@index([purgedThrough])
+}
+
+/// A number that messaged the WhatsApp line without being an active registered field
+/// agent (the allowlist). It is warned on each message and blocked at the limit.
+model UnregisteredSender {
+  id           String    @id @default(uuid())
+  /// E.164 with a leading "+"
+  phone        String    @unique
+  messageCount Int       @default(0)
+  /// Start of the latest message, so an administrator can recognise a real agent
+  lastText     String?
+  firstMessageAt DateTime @default(now())
+  lastMessageAt DateTime @default(now())
+  blockedAt    DateTime?
+  /// Whether Meta accepted the block (the number can no longer message the line)
+  metaBlocked  Boolean   @default(false)
+  metaBlockError String?
+  /// When an administrator acknowledged the report, and who (keycloakId)
+  reviewedAt   DateTime?
+  reviewedBy   String?
+
+  @@index([blockedAt])
+  @@index([lastMessageAt])
 }

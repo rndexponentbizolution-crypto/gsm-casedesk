@@ -73,10 +73,12 @@ export class AuditService {
       actor === 'system' || actor === 'bot'
         ? null
         : await tx.user.findUnique({ where: { keycloakId: actor } });
-    const previous = await tx.auditEvent.findFirst({
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      select: { hash: true, createdAt: true },
-    });
+    // After the retention job has deleted every event, chain on from the checkpoint.
+    const previous =
+      (await tx.auditEvent.findFirst({
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: { hash: true, createdAt: true },
+      })) ?? (await this.checkpoint(tx));
     // Keep the chain strictly time-ordered so "latest" is unambiguous.
     let createdAt = new Date();
     if (previous && createdAt.getTime() <= previous.createdAt.getTime())
@@ -97,6 +99,52 @@ export class AuditService {
         createdAt,
       },
     });
+  }
+
+  /** Where the chain starts after old events were deleted (the newest checkpoint). */
+  private async checkpoint(db: Tx | PrismaService) {
+    const checkpoint = await db.auditCheckpoint.findFirst({
+      orderBy: { purgedThrough: 'desc' },
+    });
+    return checkpoint
+      ? { hash: checkpoint.lastHash, createdAt: checkpoint.purgedThrough }
+      : null;
+  }
+
+  /**
+   * Deletes every event older than `cutoff` (the start of the chain) and leaves a
+   * checkpoint holding the newest deleted event's hash, so the rest still verifies.
+   * The deletion itself is recorded as an AUDIT_EVENTS_PURGED event.
+   */
+  async purgeBefore(cutoff: Date, dryRun = false) {
+    return this.prisma.$transaction(
+      async (tx) => {
+        await this.lock(tx);
+        const where = { createdAt: { lt: cutoff } };
+        const count = await tx.auditEvent.count({ where });
+        if (!count || dryRun) return count;
+        const last = await tx.auditEvent.findFirstOrThrow({
+          where,
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          select: { hash: true, createdAt: true },
+        });
+        await tx.auditEvent.deleteMany({ where });
+        await tx.auditCheckpoint.create({
+          data: {
+            purgedThrough: last.createdAt,
+            lastHash: last.hash,
+            purgedCount: count,
+          },
+        });
+        await this.record(tx, null, 'system', 'AUDIT_EVENTS_PURGED', {
+          count,
+          before: cutoff.toISOString(),
+          lastHash: last.hash,
+        });
+        return count;
+      },
+      { timeout: 120_000 },
+    );
   }
 
   /** Records one event in its own locked transaction. */
@@ -122,8 +170,12 @@ export class AuditService {
     linkOnly: number;
     brokenAt: string | null;
     reason?: string;
+    /** Events up to this time were deleted by the retention job. */
+    purgedThrough?: string;
   }> {
-    let previousHash: string | null = null;
+    const checkpoint = await this.checkpoint(this.prisma);
+    const purgedThrough = checkpoint?.createdAt.toISOString();
+    let previousHash: string | null = checkpoint?.hash ?? null;
     let checked = 0;
     let linkOnly = 0;
     let cursor: { createdAt: Date; id: string } | null = null;
@@ -156,6 +208,7 @@ export class AuditService {
           return {
             checked,
             linkOnly,
+            purgedThrough,
             brokenAt: event.id,
             reason: 'previousHash does not match the prior event',
           };
@@ -175,6 +228,7 @@ export class AuditService {
             return {
               checked,
               linkOnly,
+              purgedThrough,
               brokenAt: event.id,
               reason: 'hash does not match the event contents',
             };
@@ -185,6 +239,6 @@ export class AuditService {
       const last = page[page.length - 1];
       cursor = { createdAt: last.createdAt, id: last.id };
     }
-    return { checked, linkOnly, brokenAt: null };
+    return { checked, linkOnly, purgedThrough, brokenAt: null };
   }
 }

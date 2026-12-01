@@ -5,7 +5,10 @@ import { backoffMs } from './messaging.service';
 import {
   MetaClient,
   MetaError,
+  parseTemplates,
   parseWebhook,
+  renderTemplate,
+  templateMessage,
   textMessage,
   validSignature,
 } from './whatsapp';
@@ -159,6 +162,132 @@ describe('MetaClient', () => {
     expect(error).toBeInstanceOf(MetaError);
     expect(error.code).toBe(131047);
     expect(error.permanent).toBe(true);
+    expect(error.message).toMatch(/send an approved template/);
+  });
+});
+
+describe('templates', () => {
+  const approved = (
+    name: string,
+    components: unknown[],
+    extra: Record<string, unknown> = {},
+  ) => ({
+    name,
+    language: 'en',
+    status: 'APPROVED',
+    category: 'UTILITY',
+    components,
+    ...extra,
+  });
+
+  it('keeps approved templates and marks the ones CaseDesk cannot fill', () => {
+    const templates = parseTemplates([
+      approved('follow_up', [
+        { type: 'HEADER', format: 'TEXT', text: 'GSM Back Office' },
+        {
+          type: 'BODY',
+          text: 'Hi {{1}}, case {{2}} needs you. {{1}}, reply here.',
+        },
+        { type: 'FOOTER', text: 'Do not share your PIN' },
+        { type: 'BUTTONS', buttons: [{ type: 'QUICK_REPLY', text: 'OK' }] },
+      ]),
+      approved('named', [{ type: 'BODY', text: 'Hello {{first_name}}' }], {
+        parameter_format: 'NAMED',
+      }),
+      approved('with_image', [
+        { type: 'HEADER', format: 'IMAGE' },
+        { type: 'BODY', text: 'Hi' },
+      ]),
+      approved('with_link', [
+        { type: 'BODY', text: 'Hi' },
+        {
+          type: 'BUTTONS',
+          buttons: [{ type: 'URL', url: 'https://x.example/{{1}}' }],
+        },
+      ]),
+      {
+        ...approved('pending', [{ type: 'BODY', text: 'Hi' }]),
+        status: 'PENDING',
+      },
+    ]);
+    expect(templates.map((t) => [t.name, t.sendable])).toEqual([
+      ['follow_up', true],
+      ['named', true],
+      ['with_image', false],
+      ['with_link', false],
+    ]);
+    expect(templates[0]).toMatchObject({
+      params: ['1', '2'],
+      named: false,
+      header: 'GSM Back Office',
+    });
+    expect(templates[1]).toMatchObject({ params: ['first_name'], named: true });
+    expect(templates[2].reason).toMatch(/image header/);
+    expect(templates[3].reason).toMatch(/link button variable/);
+    expect(renderTemplate(templates[0], ['Joseph', 'GSM-1'])).toBe(
+      'GSM Back Office\n\nHi Joseph, case GSM-1 needs you. Joseph, reply here.\n\nDo not share your PIN',
+    );
+  });
+
+  it('builds positional and named template messages', () => {
+    const base = {
+      kind: 'template' as const,
+      to: '+260 97 000 0001',
+      name: 't',
+      language: 'en_US',
+    };
+    expect(templateMessage({ ...base, named: false, params: [] })).toEqual({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: '260970000001',
+      type: 'template',
+      template: { name: 't', language: { code: 'en_US' } },
+    });
+    expect(
+      templateMessage({
+        ...base,
+        named: true,
+        params: [{ key: 'first_name', value: 'Joseph' }],
+      }).template,
+    ).toMatchObject({
+      components: [
+        {
+          type: 'body',
+          parameters: [
+            { type: 'text', parameter_name: 'first_name', text: 'Joseph' },
+          ],
+        },
+      ],
+    });
+  });
+
+  it('lists templates across pages', async () => {
+    const urls: string[] = [];
+    const pages = [
+      {
+        data: [approved('b', [{ type: 'BODY', text: 'B' }])],
+        paging: { cursors: { after: 'CUR' }, next: 'https://next' },
+      },
+      {
+        data: [approved('a', [{ type: 'BODY', text: 'A' }])],
+        paging: { cursors: { after: 'END' } },
+      },
+    ];
+    const fake = ((url: string) => {
+      urls.push(url);
+      return Promise.resolve(new Response(JSON.stringify(pages.shift())));
+    }) as unknown as typeof fetch;
+    const templates = await new MetaClient(
+      'T',
+      'PN1',
+      'v22.0',
+      fake,
+    ).listTemplates('WABA1');
+    expect(templates.map((t) => t.name)).toEqual(['a', 'b']);
+    expect(urls[0]).toMatch(
+      /^https:\/\/graph\.facebook\.com\/v22\.0\/WABA1\/message_templates\?/,
+    );
+    expect(urls[1]).toContain('after=CUR');
   });
 });
 
@@ -197,6 +326,7 @@ describe('validateConfig', () => {
     });
     expect(live.mode).toBe('live');
     expect(live.warnings.join()).toMatch(/CLAMAV_HOST/);
+    expect(live.warnings.join()).toMatch(/META_WABA_ID/);
   });
   it('warns that AUTH_MODE=demo does nothing, and refuses development storage keys in production', () => {
     expect(validateConfig({ ...base, AUTH_MODE: 'demo' }).warnings.join()).toMatch(/AUTH_MODE=demo is ignored/);

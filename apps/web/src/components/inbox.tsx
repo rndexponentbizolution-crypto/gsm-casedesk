@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   Clock,
   Download,
+  FileCheck2,
   FileText,
   ImageIcon,
   Paperclip,
@@ -33,6 +34,7 @@ import {
   downloadAttachment,
   useChangeStatus,
   useDashboard,
+  useHealth,
   useQueryTypes,
   useReassign,
   useReply,
@@ -69,6 +71,7 @@ import { useIdentity } from "@/lib/identity";
 import { useNow } from "@/lib/use-now";
 import { EscalationCard, LogFields, PinResetWorkspace, SlaCard } from "./casework";
 import { EffectPill, ResponsePicker, suggestedResponseIds } from "./responses";
+import { TemplateSender } from "./templates";
 import { Avatar, Button, EmptyState, ErrorNotice, Skeleton, StatusBadge, inputClass } from "./ui";
 
 export type InboxView = "mine" | "all" | "escalated";
@@ -457,6 +460,11 @@ function Conversation({
   const textRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const window24 = serviceWindow(ticket, now);
+  const live = useHealth().data?.mode === "live";
+  const [showTemplates, setShowTemplates] = useState(false);
+  useEffect(() => setShowTemplates(false), [ticket.id]);
+  // Live, WhatsApp only accepts approved templates once the 24-hour window has closed.
+  const templateOnly = live && !window24.open;
   const canAct = can("tickets.reply") && (isSupervisor || ticket.assignedUserId === identity.id);
   const closed = !isOpen(ticket);
   const bot = withBot(ticket);
@@ -591,7 +599,13 @@ function Conversation({
             <Bot size={13} aria-hidden /> The bot is handling this ({BOT_STATE_LABEL[ticket.botState]?.toLowerCase()}). Replying takes the conversation over.
           </p>
         ) : (
-          <WindowBanner open={window24.open} remainingMs={window24.remainingMs} />
+          <WindowBanner
+            open={window24.open}
+            remainingMs={window24.remainingMs}
+            live={live}
+            firstName={ticket.agent.name.split(" ")[0]}
+            onTemplates={canAct && !closed && !templateOnly && !showTemplates ? () => setShowTemplates(true) : undefined}
+          />
         )}
         {!canAct ? (
           <p className="rounded-lg bg-slate-50 px-3 py-3 text-center text-sm text-slate-500">This ticket is assigned to {ticket.assignee}. Only they or a supervisor can reply.</p>
@@ -605,6 +619,8 @@ function Conversation({
               Reopen case
             </Button>
           </div>
+        ) : templateOnly || showTemplates ? (
+          <TemplateSender ticket={ticket} onClose={templateOnly ? undefined : () => setShowTemplates(false)} />
         ) : (
           <>
             {picker && <ResponsePicker responses={responses} queryType={ticket.queryType} initialQuery={picker.query} onPick={pick} onClose={() => setPicker(null)} />}
@@ -704,15 +720,39 @@ function Conversation({
   );
 }
 
-function WindowBanner({ open, remainingMs }: { open: boolean; remainingMs: number }) {
-  return open ? (
-    <p className="mb-2 flex items-center gap-1.5 text-[11px] text-emerald-700">
-      <ShieldCheck size={13} aria-hidden /> 24-hour reply window open · {formatDuration(remainingMs)} left
-    </p>
-  ) : (
-    <p className="mb-2 flex items-center gap-1.5 text-[11px] text-amber-700">
-      <ShieldAlert size={13} aria-hidden /> Outside the 24-hour window. Once WhatsApp is live, an approved template will be needed to reply.
-    </p>
+function WindowBanner({
+  open,
+  remainingMs,
+  live,
+  firstName,
+  onTemplates,
+}: {
+  open: boolean;
+  remainingMs: number;
+  live: boolean;
+  firstName: string;
+  onTemplates?: () => void;
+}) {
+  return (
+    <div className="mb-2 flex items-center gap-1.5 text-[11px]">
+      {open ? (
+        <p className="flex items-center gap-1.5 text-emerald-700">
+          <ShieldCheck size={13} aria-hidden /> 24-hour reply window open · {formatDuration(remainingMs)} left
+        </p>
+      ) : (
+        <p className="flex items-center gap-1.5 text-amber-700">
+          <ShieldAlert size={13} className="shrink-0" aria-hidden />
+          {live
+            ? `Outside the 24-hour window: only an approved template can be sent until ${firstName} replies.`
+            : "Outside the 24-hour window. Once WhatsApp is live, only an approved template can be sent."}
+        </p>
+      )}
+      {onTemplates && (
+        <button onClick={onTemplates} className="ml-auto shrink-0 rounded px-1.5 py-0.5 font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900">
+          Send a template
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -765,6 +805,11 @@ function Bubble({ message, templateTitle, senderName }: { message: Message; temp
           {templateTitle && !fromBot && (
             <span className="mr-1 flex min-w-0 max-w-[11rem] items-center gap-0.5 rounded bg-slate-900/5 px-1 font-medium" title={`Standard response: ${templateTitle}`}>
               <BookOpenText size={9} className="shrink-0" aria-hidden /> <span className="truncate">{templateTitle}</span>
+            </span>
+          )}
+          {message.whatsappTemplate && (
+            <span className="mr-1 flex min-w-0 max-w-[11rem] items-center gap-0.5 rounded bg-slate-900/5 px-1 font-medium" title={`WhatsApp template: ${message.whatsappTemplate}`}>
+              <FileCheck2 size={9} className="shrink-0" aria-hidden /> <span className="truncate">{message.whatsappTemplate}</span>
             </span>
           )}
           {message.simulated && <span className="mr-1 rounded bg-slate-900/5 px-1 font-medium uppercase tracking-wide">Sim</span>}

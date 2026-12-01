@@ -8,6 +8,8 @@ import { AdminService } from './admin.service';
 import { AppService } from './app.service';
 import { AuditService } from './audit.service';
 import { KeycloakAdmin } from './keycloak-admin';
+import { UnregisteredSendersService } from './unregistered';
+import { MetaClient } from './whatsapp';
 import { effectivePermissions } from './permissions';
 import { PrismaService } from './prisma.service';
 import { ScannerService } from './scanner';
@@ -63,7 +65,7 @@ describe('Administration', () => {
 
   beforeAll(async () => {
     module = await Test.createTestingModule({
-      providers: [AdminService, AppService, AuditService, PrismaService, ScannerService, StorageService],
+      providers: [AdminService, AppService, AuditService, PrismaService, ScannerService, StorageService, UnregisteredSendersService, { provide: MetaClient, useValue: {} }],
     })
       .useMocker((token) => (token === KeycloakAdmin ? keycloak : undefined))
       .compile();
@@ -85,6 +87,7 @@ describe('Administration', () => {
       prisma.whatsAppContact.deleteMany(),
       prisma.user.deleteMany({ where: { email: { endsWith: '@created.test' } } }),
       prisma.fieldAgent.deleteMany({ where: { phone: { startsWith: '+26099' } } }),
+      prisma.unregisteredSender.deleteMany(),
     ]);
     await seedFixtures(prisma);
   });
@@ -186,6 +189,62 @@ describe('Administration', () => {
     await expect(admin.createFieldAgent(ADMIN, { name: 'Twin', phone: '+260990000001' })).rejects.toBeInstanceOf(ConflictException);
     const updated = await admin.updateFieldAgent(ADMIN, agent.id, { active: false, storeName: 'Kabwe Container' });
     expect(updated).toMatchObject({ active: false, storeName: 'Kabwe Container' });
+  });
+
+  it('imports the allowlist from a CSV: preview first, then add, update and reactivate', async () => {
+    await admin.createFieldAgent(ADMIN, { name: 'Old Agent', phone: '+260990000010' });
+    const inactive = await admin.createFieldAgent(ADMIN, { name: 'Gone Agent', phone: '+260990000011' });
+    await admin.updateFieldAgent(ADMIN, inactive.id, { active: false });
+    // A number that was blocked as a stranger but is a real agent.
+    await prisma.unregisteredSender.create({ data: { phone: '+260990000013', messageCount: 3, blockedAt: new Date() } });
+    const csv = [
+      'Phone Number,Name,Region',
+      '+260990000010,Old Agent,Lusaka',
+      '0990000011,,',
+      '260990000012,"Banda, Mary",Central',
+      '+260 99 000 0013,,',
+      'hello,,',
+      '+260990000012,Dup,',
+    ].join('\r\n');
+
+    await expect(admin.importFieldAgents(AGENT_1, csv, { dryRun: true, deactivateMissing: false })).rejects.toBeInstanceOf(ForbiddenException);
+    const preview = await admin.importFieldAgents(ADMIN, csv, { dryRun: true, deactivateMissing: false });
+    expect(preview).toMatchObject({ dryRun: true, rows: 4, added: 2, reactivated: 1, updated: 1, unchanged: 0, deactivated: 0, problemCount: 2 });
+    expect(preview.problems).toEqual([
+      { line: 6, value: 'hello', reason: 'Not a phone number' },
+      { line: 7, value: '+260990000012', reason: 'Same number as line 4; skipped' },
+    ]);
+    expect(await prisma.fieldAgent.count({ where: { phone: { startsWith: '+26099' } } })).toBe(2);
+
+    const done = await admin.importFieldAgents(ADMIN, csv, { dryRun: false, deactivateMissing: false });
+    expect(done).toMatchObject({ dryRun: false, added: 2, warnings: [] });
+    const agents = await prisma.fieldAgent.findMany({ where: { phone: { startsWith: '+26099' } }, orderBy: { phone: 'asc' } });
+    expect(agents.map((a) => [a.phone, a.name, a.region, a.active])).toEqual([
+      ['+260990000010', 'Old Agent', 'Lusaka', true],
+      ['+260990000011', 'Gone Agent', null, true],
+      ['+260990000012', 'Banda, Mary', 'Central', true],
+      ['+260990000013', '+260990000013', null, true],
+    ]);
+    // Allowed now, so the old block is gone.
+    expect(await prisma.unregisteredSender.count()).toBe(0);
+    expect(await prisma.auditEvent.count({ where: { eventType: 'FIELD_AGENTS_IMPORTED' } })).toBe(1);
+
+    // Importing the same file again changes nothing.
+    expect(await admin.importFieldAgents(ADMIN, csv, { dryRun: true, deactivateMissing: false })).toMatchObject({ added: 0, updated: 0, reactivated: 0, unchanged: 4 });
+    await expect(admin.importFieldAgents(ADMIN, 'hello\n', { dryRun: true, deactivateMissing: false })).rejects.toThrow(/No usable phone numbers/);
+  });
+
+  it('can make the CSV the whole allowlist, deactivating everyone not in it', async () => {
+    await admin.createFieldAgent(ADMIN, { name: 'Stays', phone: '+260990000020' });
+    await admin.createFieldAgent(ADMIN, { name: 'Leaves', phone: '+260990000021' });
+    const preview = await admin.importFieldAgents(ADMIN, '+260990000020\n', { dryRun: true, deactivateMissing: true });
+    const phones = preview.deactivatedAgents.map((a) => a.phone);
+    expect(phones).toEqual(expect.arrayContaining(['+260990000021', JOSEPH]));
+    expect(phones).not.toContain('+260990000020');
+    await admin.importFieldAgents(ADMIN, '+260990000020\n', { dryRun: false, deactivateMissing: true });
+    expect((await prisma.fieldAgent.findUniqueOrThrow({ where: { phone: '+260990000021' } })).active).toBe(false);
+    expect((await prisma.fieldAgent.findUniqueOrThrow({ where: { phone: '+260990000020' } })).active).toBe(true);
+    await seedFixtures(prisma); // the shared fixtures were deactivated too
   });
 
   it("won't change the number of an agent who already has conversations", async () => {

@@ -1,6 +1,8 @@
 // Must run before anything that reads process.env (e.g. the auth guard).
 import { loadEnv } from './load-env';
 loadEnv();
+// Error tracking must be set up before the rest of the app is loaded.
+import { errorTrackingEnabled } from './instrument';
 
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
@@ -36,6 +38,7 @@ async function bootstrap() {
   app.enableCors({ origin: origins });
   log.log(`CORS allowed origins: ${origins.join(', ')}`);
   log.log(`Messaging mode: ${mode}`);
+  log.log(`Error tracking: ${errorTrackingEnabled ? 'on' : 'off (SENTRY_DSN not set)'}`);
   app.use(helmet());
   app.useGlobalPipes(
     new ValidationPipe({

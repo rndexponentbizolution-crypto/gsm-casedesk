@@ -24,7 +24,8 @@
     "db:seed": "prisma db seed",
     "db:deploy": "prisma migrate deploy",
     "staff": "ts-node --transpile-only src/cli/staff.ts",
-    "audit:verify": "ts-node --transpile-only src/cli/audit-verify.ts"
+    "audit:verify": "ts-node --transpile-only src/cli/audit-verify.ts",
+    "retention": "ts-node --transpile-only src/cli/retention.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1175.0",
@@ -36,6 +37,7 @@
     "@nestjs/throttler": "^6.8.0",
     "@nestjs/websockets": "^12.5.1",
     "@prisma/client": "6.19.0",
+    "@sentry/nestjs": "^11.21.0",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.15.1",
     "helmet": "^8.3.0",

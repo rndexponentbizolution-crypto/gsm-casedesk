@@ -38,7 +38,7 @@ docker compose up -d --build
 Every port is bound to `127.0.0.1`: nothing is reachable from other machines.
 
 ## Accounts and permissions
-Staff sign in through Keycloak only. An administrator manages accounts under **Staff & access**: creating someone makes their Keycloak sign-in and shows a one-time password to hand over; each person gets a role (Back office, Supervisor, Administrator) whose default permissions can then be granted or removed individually. Deactivating someone disables their sign-in at once. Field agents are added under **Field agents**. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#sign-in-and-permissions).
+Staff sign in through Keycloak only. An administrator manages accounts under **Staff & access**: creating someone makes their Keycloak sign-in and shows a one-time password to hand over; each person gets a role (Back office, Supervisor, Administrator) whose default permissions can then be granted or removed individually. Deactivating someone disables their sign-in at once. Field agents are added under **Field agents**, one at a time or by uploading a CSV of numbers; they are the allowlist for the WhatsApp line. Other numbers are asked to stop, then blocked and reported after 3 messages. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#sign-in-and-permissions).
 
 ## WhatsApp
 Until live WhatsApp is connected (`SIMULATION_ENABLED=true`, the default), replies are recorded but not sent and no messages come in. Live delivery through Meta's WhatsApp Cloud API is built in and switches on with `SIMULATION_ENABLED=false` plus the Meta credentials.

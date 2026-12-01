@@ -4,6 +4,8 @@
  * `live`: outbound messages go to Meta's WhatsApp Cloud API through the outbox and
  * the signed Meta webhook is the only way in.
  */
+import { retentionSettings } from './retention';
+
 export type MessagingMode = 'simulation' | 'live';
 
 export function messagingMode(
@@ -51,6 +53,32 @@ export function validateConfig(env: NodeJS.ProcessEnv = process.env): {
       problems.push(
         `SIMULATION_ENABLED=false (live WhatsApp) requires ${missing.join(', ')}.`,
       );
+    if (!env.META_WABA_ID?.trim())
+      warnings.push(
+        'META_WABA_ID is not set: staff cannot send approved templates, so field agents who have not written in 24 hours cannot be reached.',
+      );
+  }
+
+  try {
+    const retention = retentionSettings(env);
+    if (
+      retention.tickets !== null &&
+      retention.delivery !== null &&
+      retention.delivery > retention.tickets
+    )
+      warnings.push(
+        `RETENTION_DELIVERY_DAYS (${retention.delivery}) is longer than RETENTION_TICKET_DAYS (${retention.tickets}): copies of message text outlive their tickets.`,
+      );
+    if (
+      retention.audit !== null &&
+      retention.tickets !== null &&
+      retention.audit < retention.tickets
+    )
+      warnings.push(
+        `RETENTION_AUDIT_DAYS (${retention.audit}) is shorter than RETENTION_TICKET_DAYS (${retention.tickets}): kept tickets lose their history.`,
+      );
+  } catch (error) {
+    problems.push((error as Error).message);
   }
 
   if (production) {

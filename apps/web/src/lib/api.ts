@@ -25,6 +25,8 @@ export type Message = {
   /** "bot", "system", or the staff member's id */
   sender?: string | null;
   templateId?: string | null;
+  /** Approved WhatsApp template sent, as "name (language)". */
+  whatsappTemplate?: string | null;
   interactive?: { type?: "list"; button?: string; options?: MenuOption[]; replyId?: string } | null;
   mediaType?: string | null;
   createdAt: string;
@@ -163,6 +165,8 @@ export type FieldAgent = {
   storeName?: string | null;
   shopType?: string | null;
   active: boolean;
+  /** Set when saving worked but a Meta block on the number could not be lifted. */
+  warning?: string;
 };
 
 export type Health = { status: string; database?: "ok" | "error"; mode: string; timestamp: string };
@@ -297,6 +301,31 @@ export function useOperations() {
   });
 }
 
+/** An approved template from the WhatsApp Business Account (see the API's whatsapp.ts). */
+export type WhatsAppTemplate = {
+  name: string;
+  language: string;
+  category: string;
+  header: string | null;
+  body: string;
+  footer: string | null;
+  params: string[];
+  named: boolean;
+  sendable: boolean;
+  reason: string | null;
+};
+
+export type TemplateCatalogue = { configured: boolean; templates: WhatsAppTemplate[] };
+
+export function useWhatsAppTemplates(enabled = true) {
+  return useQuery({
+    queryKey: ["whatsapp-templates"],
+    queryFn: () => apiFetch<TemplateCatalogue>("/api/whatsapp/templates"),
+    staleTime: 5 * 60_000,
+    enabled,
+  });
+}
+
 export function useHealth() {
   return useQuery({
     queryKey: ["health"],
@@ -380,6 +409,15 @@ export function useUpdateCase(ticketId: string) {
 }
 
 /** Send a file (with an optional caption) to the field agent on WhatsApp. */
+export function useSendTemplate(ticketId: string) {
+  const afterWrite = useAfterWrite();
+  return useMutation({
+    mutationFn: (input: { name: string; language: string; values: string[] }) =>
+      apiFetch<Ticket>(`/api/tickets/${ticketId}/template`, { method: "POST", body: JSON.stringify(input) }),
+    onSuccess: (ticket) => afterWrite(ticket),
+  });
+}
+
 export function useSendMedia(ticketId: string) {
   const afterWrite = useAfterWrite();
   return useMutation({
@@ -479,10 +517,77 @@ export function useResetPassword() {
 export type FieldAgentInput = Partial<Pick<FieldAgent, "name" | "phone" | "employeeId" | "region" | "storeName" | "shopType" | "active">>;
 
 export function useSaveFieldAgent() {
-  const invalidate = useInvalidate("field-agents");
+  const invalidate = useInvalidate("field-agents", "unregistered-senders");
   return useMutation({
     mutationFn: ({ id, ...input }: FieldAgentInput & { id?: string }) =>
       apiFetch<FieldAgent>(id ? `/api/field-agents/${id}` : "/api/field-agents", { method: id ? "PATCH" : "POST", body: JSON.stringify(input) }),
+    onSuccess: invalidate,
+  });
+}
+
+// ---------- allowlist ----------
+
+export type ImportSummary = {
+  dryRun: boolean;
+  rows: number;
+  added: number;
+  reactivated: number;
+  updated: number;
+  unchanged: number;
+  deactivated: number;
+  deactivatedAgents: Array<{ name: string; phone: string }>;
+  problems: Array<{ line: number; value: string; reason: string }>;
+  problemCount: number;
+  warnings: string[];
+};
+
+/** Uploads an allowlist CSV; dryRun previews without changing anything. */
+export function useImportFieldAgents() {
+  const invalidate = useInvalidate("field-agents", "unregistered-senders");
+  return useMutation({
+    mutationFn: ({ file, dryRun, deactivateMissing }: { file: File; dryRun: boolean; deactivateMissing: boolean }) => {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("dryRun", String(dryRun));
+      form.append("deactivateMissing", String(deactivateMissing));
+      return apiFetch<ImportSummary>("/api/field-agents/import", { method: "POST", body: form });
+    },
+    onSuccess: (summary) => {
+      if (!summary.dryRun) invalidate();
+    },
+  });
+}
+
+export type UnregisteredSender = {
+  id: string;
+  phone: string;
+  messageCount: number;
+  lastText: string | null;
+  firstMessageAt: string;
+  lastMessageAt: string;
+  blockedAt: string | null;
+  metaBlocked: boolean;
+  metaBlockError: string | null;
+  reviewedAt: string | null;
+};
+
+export type UnregisteredSenders = { limit: number; unreviewed: number; senders: UnregisteredSender[] };
+
+/** Numbers not on the allowlist that messaged the line (warned or blocked). */
+export function useUnregisteredSenders(enabled = true) {
+  return useQuery({
+    queryKey: ["unregistered-senders"],
+    queryFn: () => apiFetch<UnregisteredSenders>("/api/unregistered-senders"),
+    enabled,
+    refetchInterval: 60_000,
+  });
+}
+
+export function useSenderAction() {
+  const invalidate = useInvalidate("unregistered-senders");
+  return useMutation({
+    mutationFn: ({ id, action }: { id: string; action: "review" | "unblock" }) =>
+      apiFetch<unknown>(`/api/unregistered-senders/${id}/${action}`, { method: "POST" }),
     onSuccess: invalidate,
   });
 }

@@ -11,8 +11,10 @@ import { type Access, requirePermission } from './permissions';
 import { AppService, mediaKind, STUCK_AFTER_MS } from './app.service';
 import { AuditService } from './audit.service';
 import { messagingMode } from './config';
+import { reportError } from './instrument';
 import { PrismaService } from './prisma.service';
 import { StorageService } from './storage';
+import { UnregisteredSendersService } from './unregistered';
 import {
   type InboundMessage,
   MetaClient,
@@ -20,6 +22,7 @@ import {
   type OutboundPayload,
   parseWebhook,
   type StatusUpdate,
+  templateMessage,
   textMessage,
 } from './whatsapp';
 
@@ -77,6 +80,7 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
     private readonly app: AppService,
     private readonly storage: StorageService,
     readonly meta: MetaClient,
+    private readonly unregistered: UnregisteredSendersService,
   ) {}
 
   onModuleInit() {
@@ -101,6 +105,7 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
       await this.processOutbox();
     } catch (error) {
       this.log.error(`Worker pass failed: ${(error as Error).message}`);
+      reportError(error, 'messaging-worker');
     } finally {
       this.running = false;
     }
@@ -181,6 +186,20 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
   private async handleInboundRow(row: InboundRow) {
     const message = row.rawPayload as unknown as InboundMessage;
     try {
+      // Not on the allowlist: warn or block, and never download what they sent.
+      if (!(await this.app.isAllowed(message.phone))) {
+        const outcome = await this.unregistered.handle(message.phone, message.text);
+        await this.prisma.inboundWebhookEvent.update({
+          where: { id: row.id },
+          data: {
+            status: 'IGNORED',
+            error: `Not a registered field agent (${outcome})`,
+            processedAt: new Date(),
+            lockedAt: null,
+          },
+        });
+        return;
+      }
       let media;
       if (message.media) {
         const download = await this.meta.downloadMedia(message.media.id);
@@ -229,6 +248,7 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
         },
       });
       this.log.warn(`Inbound ${row.providerId} attempt ${attempts} failed: ${text}`);
+      if (giveUp) reportError(error, 'inbound-message');
     }
   }
 
@@ -258,6 +278,8 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
 
   private async send(payload: OutboundPayload) {
     if (payload.kind === 'text') return this.meta.send(textMessage(payload));
+    if (payload.kind === 'template')
+      return this.meta.send(templateMessage(payload));
     const file = await this.storage.get(payload.storageKey);
     const mediaId = await this.meta.uploadMedia(file, payload.mimeType, payload.filename);
     const media: Record<string, string> = { id: mediaId };

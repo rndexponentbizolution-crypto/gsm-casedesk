@@ -164,6 +164,7 @@ const AUDIT_LABEL: Record<string, string> = {
   TICKET_REASSIGNED: "Reassigned",
   MESSAGE_RECEIVED: "Message received",
   REPLY_SUBMITTED: "Reply submitted",
+  TEMPLATE_SUBMITTED: "WhatsApp template sent",
   MESSAGE_SENT: "Reply sent",
   TICKET_RESOLVED: "Resolved",
   TICKET_STATUS_CHANGED: "Status changed",
@@ -184,6 +185,13 @@ const AUDIT_LABEL: Record<string, string> = {
   OUTBOUND_RETRIED: "Failed message retried",
   OUTBOUND_DISMISSED: "Failed message dismissed",
   REPORT_EXPORTED: "Report exported",
+  FIELD_AGENTS_IMPORTED: "Allowlist imported from CSV",
+  UNREGISTERED_NUMBER_WARNED: "Unregistered number warned",
+  UNREGISTERED_NUMBER_BLOCKED: "Unregistered number blocked and reported",
+  UNREGISTERED_NUMBER_REVIEWED: "Blocked number report acknowledged",
+  UNREGISTERED_NUMBER_UNBLOCKED: "Number unblocked",
+  TICKETS_PURGED: "Closed tickets deleted (retention)",
+  AUDIT_EVENTS_PURGED: "Old audit events deleted (retention)",
 };
 
 export function describeAudit(type: string, metadata: Record<string, unknown>, names: Map<string, string>) {
@@ -196,6 +204,7 @@ export function describeAudit(type: string, metadata: Record<string, unknown>, n
   if (type === "TICKET_STATUS_CHANGED" && typeof metadata.to === "string")
     return `${label} to ${STATUS_LABEL[metadata.to as TicketStatus] ?? metadata.to}`;
   if (type === "MESSAGE_FAILED" && typeof metadata.error === "string") return `${label}: ${metadata.error}`;
+  if (type === "TEMPLATE_SUBMITTED" && typeof metadata.template === "string") return `${label}: ${metadata.template}`;
   if ((type === "ATTACHMENT_DOWNLOADED" || type === "MEDIA_SENT" || type === "MEDIA_QUEUED") && typeof metadata.name === "string")
     return `${label}: ${metadata.name}`;
   return label;

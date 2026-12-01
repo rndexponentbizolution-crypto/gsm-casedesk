@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, Copy, KeyRound, Lock, Pencil, Plus, Search, ShieldCheck, UserMinus, UserPlus, X } from "lucide-react";
+import { Check, Copy, FileUp, KeyRound, Lock, Pencil, Plus, Search, ShieldCheck, UserMinus, UserPlus, X } from "lucide-react";
 import { useMemo, useState, type FormEvent } from "react";
 import {
   useCreateStaff,
@@ -18,6 +18,7 @@ import {
 } from "@/lib/api";
 import { awaitingReply, cn, isOpen, listTime } from "@/lib/format";
 import { ROLE_TITLE, useIdentity, type Permission, type Role } from "@/lib/identity";
+import { AllowlistImport, UnregisteredNumbers } from "../allowlist";
 import { Meter } from "../charts";
 import { Avatar, Button, Card, EmptyState, ErrorNotice, Field, inputClass, PageHeader, Skeleton } from "../ui";
 
@@ -56,6 +57,7 @@ export function FieldAgentsView() {
   const tickets = useTickets();
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<(FieldAgentInput & { id?: string }) | null>(null);
+  const [importing, setImporting] = useState(false);
   const manage = can("field_agents.manage");
 
   const rows = useMemo(() => {
@@ -73,16 +75,22 @@ export function FieldAgentsView() {
     <div className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
       <PageHeader
         title="Field agents"
-        description="Agents registered to contact GSM Back Office on WhatsApp. Messages from any other number are ignored."
+        description="The allowlist: only active agents here can use the GSM Back Office WhatsApp line. Anyone else is asked to stop, then blocked and reported."
         actions={
           manage && (
-            <Button variant="primary" size="sm" onClick={() => setEditing({ ...EMPTY_AGENT })}>
-              <Plus size={15} aria-hidden /> Add field agent
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" onClick={() => { setEditing(null); setImporting(true); }}>
+                <FileUp size={15} aria-hidden /> Import CSV
+              </Button>
+              <Button variant="primary" size="sm" onClick={() => { setImporting(false); setEditing({ ...EMPTY_AGENT }); }}>
+                <Plus size={15} aria-hidden /> Add field agent
+              </Button>
+            </div>
           )
         }
       />
-      {editing && <FieldAgentForm initial={editing} onClose={() => setEditing(null)} />}
+      {importing && <AllowlistImport onClose={() => setImporting(false)} />}
+      {editing && <FieldAgentForm key={editing.id ?? editing.phone ?? "new"} initial={editing} onClose={() => setEditing(null)} />}
       <Card bodyClassName="p-0">
         <div className="border-b border-slate-100 p-4">
           <div className="relative max-w-sm">
@@ -156,6 +164,15 @@ export function FieldAgentsView() {
           </div>
         )}
       </Card>
+      {manage && (
+        <UnregisteredNumbers
+          onAllow={(phone) => {
+            setImporting(false);
+            setEditing({ ...EMPTY_AGENT, phone });
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -163,10 +180,11 @@ export function FieldAgentsView() {
 function FieldAgentForm({ initial, onClose }: { initial: FieldAgentInput & { id?: string }; onClose: () => void }) {
   const save = useSaveFieldAgent();
   const [form, setForm] = useState(initial);
+  const [warning, setWarning] = useState<string | null>(null);
   const set = (key: keyof FieldAgentInput) => (event: { target: { value: string } }) => setForm({ ...form, [key]: event.target.value });
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    save.mutate(form, { onSuccess: onClose });
+    save.mutate(form, { onSuccess: (agent) => (agent.warning ? setWarning(agent.warning) : onClose()) });
   };
   return (
     <Card title={initial.id ? `Edit ${initial.name}` : "Add field agent"} className="mb-6" action={<CloseButton onClick={onClose} />}>
@@ -192,7 +210,7 @@ function FieldAgentForm({ initial, onClose }: { initial: FieldAgentInput & { id?
         {initial.id && (
           <label className="flex items-center gap-2 text-sm text-slate-700 sm:col-span-2 lg:col-span-3">
             <input type="checkbox" checked={form.active ?? true} onChange={(event) => setForm({ ...form, active: event.target.checked })} />
-            Active (inactive agents' messages are ignored)
+            Active (inactive agents are treated like any unknown number: asked to stop, then blocked)
           </label>
         )}
         <div className="flex items-center gap-2 sm:col-span-2 lg:col-span-3">
@@ -203,6 +221,11 @@ function FieldAgentForm({ initial, onClose }: { initial: FieldAgentInput & { id?
             Cancel
           </Button>
         </div>
+        {warning && (
+          <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800 sm:col-span-2 lg:col-span-3">
+            Saved. {warning}
+          </p>
+        )}
         {save.error && (
           <div className="sm:col-span-2 lg:col-span-3">
             <ErrorNotice error={save.error} />

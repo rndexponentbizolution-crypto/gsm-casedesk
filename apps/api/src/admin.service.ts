@@ -24,6 +24,8 @@ import {
   type RoleName,
 } from './permissions';
 import { PrismaService } from './prisma.service';
+import { readAllowlistCsv } from './allowlist-import';
+import { UnregisteredSendersService } from './unregistered';
 
 const DEFAULT_TEAM = 'Zambia Field Support';
 const ROLES: RoleName[] = ['BACK_OFFICE', 'SUPERVISOR', 'ADMINISTRATOR'];
@@ -90,7 +92,21 @@ export class AdminService {
     private readonly prisma: PrismaService,
     private readonly audits: AuditService,
     private readonly keycloak: KeycloakAdmin,
+    private readonly unregistered: UnregisteredSendersService,
   ) {}
+
+  /**
+   * A number just joined (or rejoined) the allowlist: drop its warnings and lift any
+   * block. Returns a warning to show if Meta would not lift the block.
+   */
+  private async allow(phone: string): Promise<string | null> {
+    try {
+      await this.unregistered.forget(phone);
+      return null;
+    } catch (error) {
+      return `${phone} is allowed in CaseDesk but is still blocked at Meta (${(error as Error).message}). Unblock it under Field agents → Blocked numbers.`;
+    }
+  }
 
   // ---------- staff ----------
 
@@ -326,7 +342,8 @@ export class AdminService {
       },
     });
     await this.audits.recordNow(null, actor.id, 'FIELD_AGENT_ADDED', { fieldAgentId: agent.id, phone });
-    return agent;
+    const warning = await this.allow(phone);
+    return warning ? { ...agent, warning } : agent;
   }
 
   async updateFieldAgent(actor: Access, id: string, input: FieldAgentInput) {
@@ -358,6 +375,121 @@ export class AdminService {
       fieldAgentId: id,
       fields: Object.keys(data),
     });
-    return agent;
+    const warning = agent.active ? await this.allow(agent.phone) : null;
+    return warning ? { ...agent, warning } : agent;
+  }
+
+  /**
+   * Adds the numbers in a CSV to the allowlist (new agents are named after their
+   * number until someone edits them), reactivates listed agents who were inactive and
+   * fills in any details the file gives. With deactivateMissing, active agents not in
+   * the file are deactivated, so the file becomes the whole allowlist.
+   * dryRun reports what would happen without changing anything.
+   */
+  async importFieldAgents(
+    actor: Access,
+    csv: string,
+    options: { dryRun: boolean; deactivateMissing: boolean },
+  ) {
+    requirePermission(actor, 'field_agents.manage');
+    const countryCode =
+      process.env.DEFAULT_COUNTRY_CODE?.trim().replace(/^\+/, '') ?? '260';
+    const { rows, problems, tooMany } = readAllowlistCsv(csv, countryCode || null);
+    if (tooMany)
+      throw new BadRequestException('The file has more than 10,000 rows; split it into smaller files.');
+    if (!rows.length)
+      throw new BadRequestException(
+        problems.length
+          ? 'No usable phone numbers in the file. See the problems listed.'
+          : 'The file is empty.',
+      );
+
+    const existing = await this.prisma.fieldAgent.findMany();
+    const byPhone = new Map(existing.map((agent) => [agent.phone, agent]));
+    const fields = ['name', 'employeeId', 'region', 'storeName', 'shopType'] as const;
+
+    const added: typeof rows = [];
+    const reactivated: string[] = [];
+    const updated: Array<{ id: string; data: Prisma.FieldAgentUpdateInput }> = [];
+    let unchanged = 0;
+    for (const row of rows) {
+      const agent = byPhone.get(row.phone);
+      if (!agent) {
+        added.push(row);
+        continue;
+      }
+      const data: Prisma.FieldAgentUpdateInput = {};
+      for (const field of fields)
+        if (row[field] && row[field] !== agent[field]) data[field] = row[field];
+      if (!agent.active) {
+        data.active = true;
+        reactivated.push(agent.phone);
+      }
+      if (Object.keys(data).length) updated.push({ id: agent.id, data });
+      else unchanged++;
+    }
+    const listed = new Set(rows.map((row) => row.phone));
+    const toDeactivate = options.deactivateMissing
+      ? existing.filter((agent) => agent.active && !listed.has(agent.phone))
+      : [];
+
+    const summary = {
+      dryRun: options.dryRun,
+      rows: rows.length,
+      added: added.length,
+      reactivated: reactivated.length,
+      updated: updated.length - reactivated.length,
+      unchanged,
+      deactivated: toDeactivate.length,
+      deactivatedAgents: toDeactivate.slice(0, 50).map((agent) => ({ name: agent.name, phone: agent.phone })),
+      problems: problems.slice(0, 200),
+      problemCount: problems.length,
+      warnings: [] as string[],
+    };
+    if (options.dryRun) return summary;
+
+    await this.prisma.$transaction(
+      async (tx) => {
+        await tx.fieldAgent.createMany({
+          data: added.map((row) => ({
+            phone: row.phone,
+            name: row.name ?? row.phone,
+            employeeId: row.employeeId,
+            region: row.region,
+            storeName: row.storeName,
+            shopType: row.shopType,
+          })),
+          skipDuplicates: true,
+        });
+        for (const { id, data } of updated)
+          await tx.fieldAgent.update({ where: { id }, data });
+        if (toDeactivate.length)
+          await tx.fieldAgent.updateMany({
+            where: { id: { in: toDeactivate.map((agent) => agent.id) } },
+            data: { active: false },
+          });
+        await this.audits.lock(tx);
+        await this.audits.record(tx, null, actor.id, 'FIELD_AGENTS_IMPORTED', {
+          rows: rows.length,
+          added: summary.added,
+          reactivated: summary.reactivated,
+          updated: summary.updated,
+          deactivated: summary.deactivated,
+          problems: problems.length,
+        });
+      },
+      { timeout: 60_000 },
+    );
+
+    // Newly allowed numbers lose any warnings and blocks.
+    const flagged = await this.prisma.unregisteredSender.findMany({
+      where: { phone: { in: [...added.map((row) => row.phone), ...reactivated] } },
+      select: { phone: true },
+    });
+    for (const { phone } of flagged) {
+      const warning = await this.allow(phone);
+      if (warning) summary.warnings.push(warning);
+    }
+    return summary;
   }
 }
