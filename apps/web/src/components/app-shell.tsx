@@ -19,13 +19,13 @@ import {
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { useHealth, useTickets } from "@/lib/api";
+import { useHealth, useTickets, useUnregisteredSenders } from "@/lib/api";
 import { awaitingReply, cn } from "@/lib/format";
 import { useIdentity, type Permission } from "@/lib/identity";
 import { NewTicketAlerts } from "./alerts";
 import { Avatar } from "./ui";
 
-type NavItem = { href: string; label: string; icon: LucideIcon; permission?: Permission; badge?: "mine" | "escalated" | "all" };
+type NavItem = { href: string; label: string; icon: LucideIcon; permission?: Permission; badge?: "mine" | "escalated" | "all" | "blocked" };
 
 const NAV: Array<{ section: string; items: NavItem[] }> = [
   {
@@ -43,7 +43,7 @@ const NAV: Array<{ section: string; items: NavItem[] }> = [
       { href: "/reports", label: "Reports", icon: BarChart3, permission: "reports.view" },
       { href: "/operations", label: "Operations", icon: Activity, permission: "operations.manage" },
       { href: "/responses", label: "Responses", icon: BookOpenText },
-      { href: "/field-agents", label: "Field agents", icon: Users },
+      { href: "/field-agents", label: "Field agents", icon: Users, badge: "blocked" },
       { href: "/staff", label: "Staff & access", icon: UserCog, permission: "staff.manage" },
       { href: "/settings", label: "Settings", icon: Settings },
     ],
@@ -82,11 +82,13 @@ function Sidebar({ onClose }: { onClose: () => void }) {
   const { identity, can } = useIdentity();
   const tickets = useTickets();
   const health = useHealth();
+  const blocked = useUnregisteredSenders(can("field_agents.manage"));
 
   const counts = {
     mine: (tickets.data ?? []).filter((ticket) => ticket.assignedUserId === identity.id && awaitingReply(ticket)).length,
     all: (tickets.data ?? []).filter(awaitingReply).length,
     escalated: (tickets.data ?? []).filter((ticket) => ticket.status === "ESCALATED").length,
+    blocked: blocked.data?.unreviewed ?? 0,
   };
 
   return (
@@ -130,9 +132,9 @@ function Sidebar({ onClose }: { onClose: () => void }) {
                           <span
                             className={cn(
                               "min-w-5 rounded-full px-1.5 text-center text-[11px] font-semibold",
-                              item.badge === "escalated" ? "bg-red-500/20 text-red-300" : "bg-brand/20 text-brand",
+                              item.badge === "escalated" || item.badge === "blocked" ? "bg-red-500/20 text-red-300" : "bg-brand/20 text-brand",
                             )}
-                            aria-label={`${count} ${item.badge === "escalated" ? "escalated" : "awaiting reply"}`}
+                            aria-label={`${count} ${item.badge === "escalated" ? "escalated" : item.badge === "blocked" ? "blocked numbers to review" : "awaiting reply"}`}
                           >
                             {count}
                           </span>

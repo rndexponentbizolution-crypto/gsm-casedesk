@@ -13,7 +13,8 @@ export const PERMISSIONS = {
   'reports.view': 'View desk-wide reports',
   'reports.export': 'Export reports and the daily log',
   'operations.manage': 'See and retry failed or stuck WhatsApp messages',
-  'field_agents.manage': 'Add, edit and deactivate field agents',
+  'field_agents.manage':
+    'Manage the field agent allowlist (add, import from CSV, deactivate) and blocked numbers',
   'audit.verify': 'Check the audit trail for tampering',
   'staff.manage':
     'Create staff accounts, reset passwords, and change roles and permissions',

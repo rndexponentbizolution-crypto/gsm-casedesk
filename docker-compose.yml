@@ -122,6 +122,7 @@ services:
         NEXT_PUBLIC_KEYCLOAK_URL: http://localhost:${KEYCLOAK_HOST_PORT:-8080}
         NEXT_PUBLIC_KEYCLOAK_REALM: gsm-casedesk
         NEXT_PUBLIC_KEYCLOAK_CLIENT_ID: gsm-casedesk-web
+        NEXT_PUBLIC_SENTRY_DSN: ${NEXT_PUBLIC_SENTRY_DSN:-}
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:

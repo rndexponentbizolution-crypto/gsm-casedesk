@@ -6,7 +6,7 @@ What has to be true before GSM CaseDesk handles real field agents and customer d
 
 ## 1. Decisions (you)
 - **Hosting region and providers.** The web app is on Vercel and the API on Render today. Confirm with MTN where customer data (database, attachments, backups, logs) may live, and pick providers in that region.
-- **Retention periods** for messages, attachments and audit events. CaseDesk keeps everything until told otherwise.
+- **Retention periods** for closed tickets (with their messages and attachments) and for audit events. CaseDesk keeps everything until the `RETENTION_*` settings in step 4 are set.
 - **Who administers** Keycloak, the database, storage and the Meta app.
 
 ## 2. Infrastructure (you)
@@ -31,35 +31,47 @@ Without `CLAMAV_HOST`, attachments are stored and served as `NOT_SCANNED` and th
 
 ## 4. API environment
 Required: `NODE_ENV=production`, `DATABASE_URL`, `KEYCLOAK_URL`, `KEYCLOAK_REALM`, `KEYCLOAK_AUDIENCE`, `KEYCLOAK_ADMIN_CLIENT_SECRET`, `WEB_ORIGIN` (the web URL, for CORS), the `S3_*` settings, `CLAMAV_HOST`.
-Live WhatsApp additionally: `SIMULATION_ENABLED=false`, `META_APP_SECRET`, `META_VERIFY_TOKEN`, `META_ACCESS_TOKEN`, `META_PHONE_NUMBER_ID`, `META_GRAPH_VERSION`.
-Optional: `KEYCLOAK_ISSUER` (if the API reaches Keycloak on a different URL than browsers), `RATE_LIMIT_PER_MINUTE` (default 300 per client IP), `TRUST_PROXY` (default 1 hop in production), `SWAGGER_ENABLED=true` (API docs are off in production by default), `WORKERS_ENABLED=false` (to run an API instance that serves requests but does not send/process messages).
+Live WhatsApp additionally: `SIMULATION_ENABLED=false`, `META_APP_SECRET`, `META_VERIFY_TOKEN`, `META_ACCESS_TOKEN`, `META_PHONE_NUMBER_ID`, `META_GRAPH_VERSION`, and `META_WABA_ID` (the WhatsApp Business Account id, for message templates; the API starts without it but warns).
+Optional: `KEYCLOAK_ISSUER` (if the API reaches Keycloak on a different URL than browsers), `RATE_LIMIT_PER_MINUTE` (default 300 per client IP), `TRUST_PROXY` (default 1 hop in production), `SWAGGER_ENABLED=true` (API docs are off in production by default), `WORKERS_ENABLED=false` (to run an API instance that serves requests but does not send/process messages or run the retention job).
+
+Allowlist: `UNREGISTERED_BLOCK_AFTER` (default 3 messages before an unknown number is blocked), `DEFAULT_COUNTRY_CODE` (default `260`: CSV numbers starting with 0 get it; set it empty to refuse local numbers). Error tracking: `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_TRACES_SAMPLE_RATE` (default 0, no performance tracing).
+
+Retention, in days; unset keeps everything. The API applies them once a day (and a minute after starting):
+- `RETENTION_TICKET_DAYS`: CLOSED tickets are deleted this long after closing, with their messages, attachments and stored files, assignments and status history. Tickets with a message still in the outbox (pending, failed or unconfirmed) wait until that is settled, and the ticket holding the highest reference is kept so numbers are never reused. Each batch is recorded in the audit log by reference. A ticket's audit events are kept (they follow `RETENTION_AUDIT_DAYS`).
+- `RETENTION_DELIVERY_DAYS`: raw WhatsApp traffic, i.e. processed/ignored inbound webhook events and sent/dismissed outbox entries, which hold copies of message text. Defaults to `RETENTION_TICKET_DAYS`.
+- `RETENTION_AUDIT_DAYS`: the oldest audit events. A checkpoint keeps the hash chain verifiable, and the deletion itself is an audit event. Set it at least as long as the ticket period (the API warns otherwise).
+
+Preview before enabling: `node dist/cli/retention.js --dry-run` in the API container (`npm run retention -- --dry-run` locally) prints what would be deleted. Without the flag it runs one pass immediately. Set the bucket's lifecycle rule a little longer than `RETENTION_TICKET_DAYS` as a backstop for any file the job could not delete.
 
 The API **refuses to start** with unsafe settings: live WhatsApp without the Meta credentials or a bucket, or the development storage keys in production. Fix what the error lists.
 
 The container runs `prisma migrate deploy` before starting, so deploys apply migrations automatically. Several API instances can run at once; message workers coordinate through the database.
 
 ## 5. Web environment (build time)
-`NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_KEYCLOAK_URL`, `NEXT_PUBLIC_KEYCLOAK_REALM`, `NEXT_PUBLIC_KEYCLOAK_CLIENT_ID`. These are compiled into the bundle: change them, then redeploy. There is no demo sign-in: until a hosted Keycloak exists, the hosted app cannot be signed into.
+`NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_KEYCLOAK_URL`, `NEXT_PUBLIC_KEYCLOAK_REALM`, `NEXT_PUBLIC_KEYCLOAK_CLIENT_ID`, and optionally `NEXT_PUBLIC_SENTRY_DSN` / `NEXT_PUBLIC_SENTRY_ENVIRONMENT` for browser error tracking. These are compiled into the bundle: change them, then redeploy. There is no demo sign-in: until a hosted Keycloak exists, the hosted app cannot be signed into.
 
 ## 6. Meta WhatsApp Cloud API (you)
 1. Meta Business verification; a WhatsApp Business Account with the support phone number registered.
 2. A **System User** access token with `whatsapp_business_messaging` (and `whatsapp_business_management`), not a temporary user token.
 3. In the Meta app: Webhooks → callback URL `https://<api-host>/webhooks/whatsapp`, verify token = `META_VERIFY_TOKEN`, subscribe to the **messages** field. Meta checks the URL immediately, so deploy the API with the Meta settings first.
-4. Set `SIMULATION_ENABLED=false` and redeploy. `/health` reports `"mode": "live"`.
+4. **Message templates.** In WhatsApp Manager, create the templates staff need for reaching a field agent who has gone quiet (e.g. a case follow-up asking them to reply) and submit them for approval. Set `META_WABA_ID` to the WhatsApp Business Account id; the System User token needs `whatsapp_business_management` to read templates. Approved templates appear in CaseDesk within 5 minutes.
+5. Set `SIMULATION_ENABLED=false` and redeploy. `/health` reports `"mode": "live"`.
 
 How it behaves live:
-- Incoming messages are stored first and processed by a worker; Meta's re-deliveries are de-duplicated. Messages from numbers that aren't registered field agents are ignored (visible in Operations, retryable once the agent is added).
+- Incoming messages are stored first and processed by a worker; Meta's re-deliveries are de-duplicated.
+- **The allowlist.** Only active field agents (under **Field agents**) can use the line. Administrators add them one by one or upload a CSV of numbers (**Import CSV**: preview first; optionally deactivate everyone not in the file). Anyone else gets a reply asking them to stop and saying they won't be attended to; nothing they send is downloaded or turned into a ticket. At their 3rd message (`UNREGISTERED_BLOCK_AFTER`) they get a final notice and are blocked through Meta's block API, so their messages stop arriving, and are reported: an audit event, a red count on **Field agents** in the menu, and an entry under "Numbers not on the allowlist" for an administrator to acknowledge. Adding a blocked number to the allowlist, or pressing Unblock, lifts the Meta block. Meta has no API for reporting a number to WhatsApp itself; if a number is abusive, an administrator can also report it from the WhatsApp Business app or WhatsApp Manager. A deactivated field agent is treated like any unknown number.
 - Outgoing messages (bot and staff) go through an outbox: retried with backoff (5 s doubling to 10 min, 6 attempts) on temporary errors, failed immediately on permanent ones.
 - A send interrupted mid-request is marked **Unconfirmed** rather than re-sent, because it may already have arrived.
 - Supervisors see all of this under **Operations** (and a banner on the dashboard), with Retry and Dismiss.
 
-**Known limitation:** replies outside WhatsApp's 24-hour customer-service window need pre-approved template messages, which CaseDesk does not send yet. Such replies fail with Meta error 131047 and show in Operations. Agents normally message first, so the window is usually open.
+- **The 24-hour window.** WhatsApp only accepts free-form messages (text and files) within 24 hours of the field agent's last message. After that, the conversation's reply box is replaced by the approved templates: staff pick one, fill its variables, check the preview and send it. Once the agent replies, the window reopens. The API also refuses free-form sends outside the window, so they never reach Meta and fail. Templates with a media header, a variable in the header, or a link button with a variable are listed but can't be sent from CaseDesk yet.
 
 ## 7. Monitoring and operations
 - **Uptime:** alert on `GET /health` (returns `"status": "degraded"` when the database is unreachable).
 - **Audit integrity:** run `npm run audit:verify` (container: `node dist/cli/audit-verify.js`) nightly; it exits 1 if any audit event was altered or removed. Supervisors can also call `GET /api/audit/verify`.
 - **Failed/stuck messages:** the Operations page; consider alerting when the dashboard counts are non-zero.
-- **Logs:** ship API and Keycloak logs to the log service MTN approves. **(you)** Error tracking (e.g. Sentry) is not integrated yet.
+- **Logs:** ship API and Keycloak logs to the log service MTN approves.
+- **Error tracking:** **(you)** create a project in Sentry, or a Sentry-compatible service MTN approves (self-hosted Sentry or GlitchTip keep the data in-house; Sentry's EU region is another option). Set `SENTRY_DSN` (and optionally `SENTRY_ENVIRONMENT`) on the API, and `NEXT_PUBLIC_SENTRY_DSN` as a web build argument. The API reports unexpected request errors (not 4xx) and worker failures (message processing, delivery give-ups, retention, Meta blocks); the web app reports crashes in the browser. No request bodies, headers, cookies or user details are sent, and phone numbers in error messages are masked. The API logs "Error tracking: on" at startup; trigger a test by stopping the database briefly and checking an event arrives.
 - **Backups:** monthly restore drill of the database and a sample of attachments.
 
 ## 8. Security checklist (you)
@@ -68,9 +80,12 @@ How it behaves live:
 - [ ] 2FA on every admin account: GitHub, Vercel, Render (or replacements), Meta Business, the cloud/database/storage consoles, Keycloak admin
 - [ ] Secrets only in the platforms' secret stores; development values nowhere (generate fresh ones; never reuse the local `.env`)
 - [ ] Keycloak admin console reachable only from the admin network, with its own strong password
-- [ ] Data retention periods agreed and configured (bucket lifecycle now; database retention job still to build)
+- [ ] Data retention periods agreed and configured (`RETENTION_*` settings, previewed with `--dry-run`, plus the bucket lifecycle rule)
+- [ ] Error tracking provider approved (where its data lives) and `SENTRY_DSN` / `NEXT_PUBLIC_SENTRY_DSN` set; a test error seen arriving
+- [ ] Field agent allowlist imported and checked before go-live (anyone missing will be warned and blocked after 3 messages)
 
 ## 9. Rolling back
 - **Sign-in problems:** fix Keycloak. Locked out of CaseDesk with no administrator left? `node dist/cli/staff.js reactivate --keycloak-id <id>` restores one.
 - **WhatsApp problems:** set `SIMULATION_ENABLED=true` and redeploy to stop all sending. Messages already queued stay in the outbox and resume when live mode returns; check Operations afterwards.
-- **Bad deploy:** redeploy the previous image. Migrations only add columns and indexes, so the previous version still runs against the newer schema.
+- **Bad deploy:** redeploy the previous image. Migrations only add columns, tables and indexes (and drop the audit-to-ticket foreign key), so the previous version still runs against the newer schema.
+- **Retention deleted too much:** deleted data comes back only from a database backup (point-in-time restore) and bucket versioning. Remove or raise the `RETENTION_*` settings first, so the next daily pass does not repeat it.

@@ -16,6 +16,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { AppService, MAX_MEDIA_BYTES } from './app.service';
 import { type Actor, CurrentActor, Public } from './auth';
 import { messagingMode } from './config';
+import { TemplatesService } from './templates';
 
 const upload = FileInterceptor('file', {
   limits: { fileSize: MAX_MEDIA_BYTES, files: 1 },
@@ -27,7 +28,10 @@ const disposition = (name: string) =>
 
 @Controller()
 export class AppController {
-  constructor(private readonly app: AppService) {}
+  constructor(
+    private readonly app: AppService,
+    private readonly templates: TemplatesService,
+  ) {}
 
   @Public()
   @Get('health')
@@ -72,6 +76,35 @@ export class AppController {
     @Body() body: { text?: string; templateId?: string },
   ) {
     return this.app.reply(actor, id, body.text, body.templateId);
+  }
+
+  /** Approved WhatsApp templates from Meta (`?fresh=1` skips the 5-minute cache). */
+  @Get('api/whatsapp/templates')
+  whatsappTemplates(
+    @CurrentActor() actor: Actor,
+    @Query('fresh') fresh?: string,
+  ) {
+    return this.templates.list(actor, fresh === '1' || fresh === 'true');
+  }
+
+  /** Send an approved template; `values` fill its variables in order. */
+  @Post('api/tickets/:id/template')
+  async sendTemplate(
+    @CurrentActor() actor: Actor,
+    @Param('id') id: string,
+    @Body() body: { name?: string; language?: string; values?: unknown },
+  ) {
+    if (typeof body?.name !== 'string' || typeof body?.language !== 'string')
+      throw new BadRequestException('Template name and language are required');
+    // Check the ticket is reachable before asking Meta about the template.
+    if (!(await this.app.ticket(actor, id)))
+      throw new BadRequestException('Ticket not found or not authorised');
+    const { template, values } = await this.templates.resolve(
+      body.name,
+      body.language,
+      body.values ?? [],
+    );
+    return this.app.sendTemplate(actor, id, template, values);
   }
 
   /** Send a file (multipart field "file", optional "caption") to the field agent. */

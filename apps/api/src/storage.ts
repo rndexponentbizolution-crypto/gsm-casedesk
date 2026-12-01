@@ -1,5 +1,6 @@
 import {
   CreateBucketCommand,
+  DeleteObjectCommand,
   GetObjectCommand,
   HeadBucketCommand,
   PutObjectCommand,
@@ -12,6 +13,8 @@ import { messagingMode } from './config';
 export interface ObjectStore {
   put(key: string, body: Buffer, contentType: string): Promise<void>;
   get(key: string): Promise<Buffer>;
+  /** Removes an object; succeeds if it is already gone. */
+  delete(key: string): Promise<void>;
 }
 
 /** S3-compatible storage: MinIO locally, any S3 API in production. */
@@ -61,6 +64,12 @@ class S3Store implements ObjectStore {
     );
     return Buffer.from(await result.Body!.transformToByteArray());
   }
+
+  async delete(key: string) {
+    await this.client.send(
+      new DeleteObjectCommand({ Bucket: this.bucket, Key: key }),
+    );
+  }
 }
 
 /** Simulation-only fallback when no bucket is configured. Lost on restart. */
@@ -75,6 +84,10 @@ class MemoryStore implements ObjectStore {
     return body
       ? Promise.resolve(body)
       : Promise.reject(new Error(`No stored object ${key}`));
+  }
+  delete(key: string) {
+    this.objects.delete(key);
+    return Promise.resolve();
   }
 }
 
@@ -123,5 +136,9 @@ export class StorageService implements OnModuleInit, ObjectStore {
 
   get(key: string) {
     return this.store.get(key);
+  }
+
+  delete(key: string) {
+    return this.store.delete(key);
   }
 }

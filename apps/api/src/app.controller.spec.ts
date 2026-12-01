@@ -1,5 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { AppController } from './app.controller';
+import { TemplatesService } from './templates';
+import { MetaClient } from './whatsapp';
 import { AppService } from './app.service';
 import { AuditService } from './audit.service';
 import type { InboundInput } from './app.service';
@@ -62,6 +64,8 @@ describe('AppController', () => {
         PrismaService,
         ScannerService,
         StorageService,
+        TemplatesService,
+        { provide: MetaClient, useValue: {} },
       ],
     }).compile();
     await module.init();

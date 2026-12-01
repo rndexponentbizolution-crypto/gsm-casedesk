@@ -25,6 +25,9 @@ async function main() {
     }
     console.log(
       `Audit chain intact: ${result.checked} events` +
+        (result.purgedThrough
+          ? ` (events up to ${result.purgedThrough} were deleted by the retention job)`
+          : '') +
         (result.linkOnly
           ? ` (${result.linkOnly} older events predate content hashing; only their links were checked)`
           : ''),

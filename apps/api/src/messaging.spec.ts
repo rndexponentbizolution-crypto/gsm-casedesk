@@ -6,9 +6,11 @@ import { MessagingService } from './messaging.service';
 import { PrismaService } from './prisma.service';
 import { ScannerService } from './scanner';
 import { StorageService } from './storage';
-import { MetaClient, MetaError } from './whatsapp';
+import { BLOCKED_TEXT, UnregisteredSendersService, WARNING_TEXT } from './unregistered';
+import { MetaClient, MetaError, type WhatsAppTemplate } from './whatsapp';
 
 import {
+  ADMIN,
   AGENT_1,
   AGENT_2,
   assertTestDatabase,
@@ -27,6 +29,8 @@ class FakeMeta {
   sent: Array<Record<string, unknown>> = [];
   uploads: string[] = [];
   failures: Error[] = [];
+  blocks: Array<[string, boolean]> = [];
+  downloads = 0;
   private seq = 0;
   send(message: Record<string, unknown>) {
     const failure = this.failures.shift();
@@ -38,7 +42,12 @@ class FakeMeta {
     this.uploads.push(filename);
     return Promise.resolve('META-MEDIA-1');
   }
+  blockUser(phone: string, unblock = false) {
+    this.blocks.push([phone, unblock]);
+    return Promise.resolve();
+  }
   downloadMedia() {
+    this.downloads++;
     return Promise.resolve({ body: Buffer.from('%PDF-1.4 fake'), mimeType: 'application/pdf' });
   }
 }
@@ -76,6 +85,7 @@ describe('Live messaging', () => {
   let app: AppService;
   let messaging: MessagingService;
   let audits: AuditService;
+  let unregistered: UnregisteredSendersService;
   let meta: FakeMeta;
   const saved = { ...process.env };
 
@@ -100,7 +110,7 @@ describe('Live messaging', () => {
   beforeAll(async () => {
     meta = new FakeMeta();
     module = await Test.createTestingModule({
-      providers: [AppService, AuditService, MessagingService, PrismaService, ScannerService],
+      providers: [AppService, AuditService, MessagingService, PrismaService, ScannerService, UnregisteredSendersService],
     })
       .useMocker((token) => {
         if (token === StorageService) return new MemoryStorage();
@@ -111,6 +121,7 @@ describe('Live messaging', () => {
     app = module.get(AppService);
     messaging = module.get(MessagingService);
     audits = module.get(AuditService);
+    unregistered = module.get(UnregisteredSendersService);
     await prisma.$connect();
     await seedFixtures(prisma);
   });
@@ -121,9 +132,12 @@ describe('Live messaging', () => {
     meta.sent = [];
     meta.uploads = [];
     meta.failures = [];
+    meta.blocks = [];
+    meta.downloads = 0;
     await prisma.$transaction([
       prisma.outboundMessageOutbox.deleteMany(),
       prisma.inboundWebhookEvent.deleteMany(),
+      prisma.unregisteredSender.deleteMany(),
       prisma.auditEvent.deleteMany(),
       prisma.ticketStatusHistory.deleteMany(),
       prisma.ticketAssignment.deleteMany(),
@@ -171,6 +185,62 @@ describe('Live messaging', () => {
     const event = await prisma.inboundWebhookEvent.findFirstOrThrow();
     expect(event.status).toBe('IGNORED');
     expect(await prisma.ticket.count()).toBe(0);
+    expect(meta.sent).toMatchObject([{ to: '15550001111', text: { body: WARNING_TEXT } }]);
+  });
+
+  it('warns numbers that are not on the allowlist, then blocks and reports them on the third message', async () => {
+    const stranger = async (n: number, extra: Record<string, unknown> = {}) => {
+      await messaging.receiveWebhook({
+        object: 'whatsapp_business_account',
+        entry: [{ changes: [{ value: { messages: [{ from: '15550001111', id: `wamid.stranger.${n}`, type: 'text', text: { body: `hello ${n}` }, ...extra }] } }] }],
+      });
+      await messaging.tick();
+    };
+    await stranger(1);
+    await stranger(2);
+    expect(meta.sent.map((m) => [m.to, (m.text as { body: string }).body])).toEqual([
+      ['15550001111', WARNING_TEXT],
+      ['15550001111', WARNING_TEXT],
+    ]);
+    expect(meta.blocks).toEqual([]);
+
+    await stranger(3);
+    expect(meta.sent.at(-1)).toMatchObject({ to: '15550001111', text: { body: BLOCKED_TEXT } });
+    expect(meta.blocks).toEqual([['+15550001111', false]]);
+    const sender = await prisma.unregisteredSender.findUniqueOrThrow({ where: { phone: '+15550001111' } });
+    expect(sender).toMatchObject({ messageCount: 3, metaBlocked: true, lastText: 'hello 3' });
+    expect(sender.blockedAt).not.toBeNull();
+    const events = await prisma.auditEvent.findMany({ where: { eventType: { startsWith: 'UNREGISTERED_NUMBER' } }, orderBy: { createdAt: 'asc' } });
+    expect(events.map((e) => e.eventType)).toEqual(['UNREGISTERED_NUMBER_WARNED', 'UNREGISTERED_NUMBER_WARNED', 'UNREGISTERED_NUMBER_BLOCKED']);
+
+    // After that: no replies, and files they send are never downloaded.
+    meta.sent = [];
+    await stranger(4, { type: 'document', document: { id: 'MEDIA-X', mime_type: 'application/pdf', filename: 'x.pdf' } });
+    expect(meta.sent).toEqual([]);
+    expect(meta.downloads).toBe(0);
+    expect(await prisma.ticket.count()).toBe(0);
+
+    // The report: administrators see it and can acknowledge it.
+    expect(await unregistered.list(ADMIN)).toMatchObject({ limit: 3, unreviewed: 1 });
+    await expect(unregistered.list(AGENT_1)).rejects.toBeInstanceOf(ForbiddenException);
+    await unregistered.review(ADMIN, sender.id);
+    expect((await unregistered.list(ADMIN)).unreviewed).toBe(0);
+
+    // Unblocking lifts the Meta block and starts the count again.
+    await unregistered.unblock(ADMIN, sender.id);
+    expect(meta.blocks.at(-1)).toEqual(['+15550001111', true]);
+    expect(await prisma.unregisteredSender.count()).toBe(0);
+  });
+
+  it('treats a deactivated field agent as not on the allowlist', async () => {
+    await prisma.fieldAgent.update({ where: { phone: JOSEPH }, data: { active: false } });
+    try {
+      await inbound({ type: 'text', text: { body: 'Hi' } });
+      expect(await prisma.ticket.count()).toBe(0);
+      expect(meta.sent).toMatchObject([{ text: { body: WARNING_TEXT } }]);
+    } finally {
+      await prisma.fieldAgent.update({ where: { phone: JOSEPH }, data: { active: true } });
+    }
   });
 
   it('queues staff replies, retries temporary errors with backoff, then sends', async () => {
@@ -277,6 +347,86 @@ describe('Live messaging', () => {
       type: 'document',
       document: { id: 'META-MEDIA-1', caption: 'Please sign', filename: 'form.pdf' },
     });
+  });
+
+  it('after 24 hours of silence refuses free text and files, and sends an approved template', async () => {
+    const id = await openPinReset();
+    const assignee = BACK_OFFICE[(await app.ticket(SUP, id))!.assignedUserId!];
+    const dayAgo = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    await prisma.message.updateMany({
+      where: { direction: 'INBOUND' },
+      data: { createdAt: dayAgo },
+    });
+    meta.sent = [];
+
+    await expect(app.reply(assignee, id, 'Still there?')).rejects.toThrow(
+      /approved template/,
+    );
+    await expect(
+      app.sendMedia(assignee, id, {
+        buffer: Buffer.from('%PDF'),
+        originalname: 'f.pdf',
+        mimetype: 'application/pdf',
+      }),
+    ).rejects.toThrow(/approved template/);
+    expect(
+      await prisma.outboundMessageOutbox.count({
+        where: { status: 'PENDING' },
+      }),
+    ).toBe(0);
+
+    const template: WhatsAppTemplate = {
+      name: 'case_follow_up',
+      language: 'en',
+      category: 'UTILITY',
+      header: null,
+      body: 'Hi {{1}}, we need more information on case {{2}}.',
+      footer: 'GSM Back Office',
+      params: ['1', '2'],
+      named: false,
+      sendable: true,
+      reason: null,
+    };
+    const reference = (await app.ticket(SUP, id))!.reference;
+    const ticket = await app.sendTemplate(assignee, id, template, [
+      'Joseph',
+      reference,
+    ]);
+    expect(ticket.messages.at(-1)).toMatchObject({
+      body: `Hi Joseph, we need more information on case ${reference}.\n\nGSM Back Office`,
+      whatsappTemplate: 'case_follow_up (en)',
+      state: 'PENDING',
+    });
+    await messaging.tick();
+    expect(meta.sent.at(-1)).toEqual({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: '260970000001',
+      type: 'template',
+      template: {
+        name: 'case_follow_up',
+        language: { code: 'en' },
+        components: [
+          {
+            type: 'body',
+            parameters: [
+              { type: 'text', text: 'Joseph' },
+              { type: 'text', text: reference },
+            ],
+          },
+        ],
+      },
+    });
+    const types = (
+      await prisma.auditEvent.findMany({ where: { ticketId: id } })
+    ).map((e) => e.eventType);
+    expect(types).toEqual(
+      expect.arrayContaining(['TEMPLATE_SUBMITTED', 'MESSAGE_SENT']),
+    );
+
+    // The field agent answers: the window reopens and free text works again.
+    await inbound({ type: 'text', text: { body: 'Yes, here' } });
+    await expect(app.reply(assignee, id, 'Thanks')).resolves.toBeDefined();
   });
 
 

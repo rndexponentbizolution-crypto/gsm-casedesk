@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
-import { APP_GUARD } from '@nestjs/core';
+import { APP_FILTER, APP_GUARD } from '@nestjs/core';
+import { SentryGlobalFilter, SentryModule } from '@sentry/nestjs/setup';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AdminController } from './admin.controller';
 import { AdminService } from './admin.service';
@@ -11,12 +12,17 @@ import { AuthGuard, TokenVerifier } from './auth';
 import { MessagingController } from './messaging.controller';
 import { MessagingService } from './messaging.service';
 import { PrismaService } from './prisma.service';
+import { RetentionService } from './retention';
 import { ScannerService } from './scanner';
 import { StorageService } from './storage';
+import { TemplatesService } from './templates';
+import { UnregisteredSendersService } from './unregistered';
 import { MetaClient } from './whatsapp';
 
 @Module({
   imports: [
+    // Error tracking; does nothing unless SENTRY_DSN is set (see instrument.ts).
+    SentryModule.forRoot(),
     // Per client IP, per instance. The Meta webhook and /health skip it.
     ThrottlerModule.forRoot([
       {
@@ -33,10 +39,15 @@ import { MetaClient } from './whatsapp';
     AuditService,
     MessagingService,
     PrismaService,
+    RetentionService,
     ScannerService,
     StorageService,
+    TemplatesService,
     TokenVerifier,
+    UnregisteredSendersService,
     { provide: MetaClient, useFactory: () => new MetaClient() },
+    // Reports unexpected errors (not 4xx HttpExceptions), then responds as Nest normally would.
+    { provide: APP_FILTER, useClass: SentryGlobalFilter },
     // Throttle first so floods are rejected before token verification work.
     { provide: APP_GUARD, useClass: ThrottlerGuard },
     { provide: APP_GUARD, useClass: AuthGuard },
