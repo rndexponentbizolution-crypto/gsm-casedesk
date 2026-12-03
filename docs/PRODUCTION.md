@@ -80,6 +80,7 @@ How it behaves live:
 ## 8. Security checklist (you)
 - [ ] MTN security/privacy/compliance approval recorded (ACCEPTANCE_CHECKLIST.md)
 - [ ] Penetration test of the deployed system, findings fixed
+- [ ] Pilot completed and approved ([PILOT.md](PILOT.md))
 - [ ] 2FA on every admin account: GitHub, Vercel, Render (or replacements), Meta Business, the cloud/database/storage consoles, Keycloak admin
 - [ ] Secrets only in the platforms' secret stores; development values nowhere (generate fresh ones; never reuse the local `.env`)
 - [ ] Keycloak admin console reachable only from the admin network, with its own strong password

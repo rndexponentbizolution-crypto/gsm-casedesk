@@ -56,7 +56,7 @@ Attachments are stored in S3-compatible storage (`S3_*`; MinIO in Compose). Leav
 See [STAGING.md](STAGING.md): everything on one server, with HTTPS.
 
 ## Production
-See [PRODUCTION.md](PRODUCTION.md) for the go-live runbook.
+See [PRODUCTION.md](PRODUCTION.md) for the go-live runbook, and [PILOT.md](PILOT.md) for the pilot.
 
 ## Operations
 - Back up PostgreSQL (both the `casedesk` and `keycloak` databases) before upgrades.
