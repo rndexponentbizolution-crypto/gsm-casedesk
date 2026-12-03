@@ -1,7 +1,7 @@
 // The whole platform for the end-to-end tests, on its own ports and in throwaway
 // containers, so it never touches the development database, Keycloak or .env.
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -58,6 +58,16 @@ async function until(what, check, seconds = 120) {
 }
 const answers = (url) => async () => (await fetch(url)).ok;
 
+/** Keeps the containers' logs, for when something did not start. */
+export function saveLogs() {
+  for (const name of containers)
+    try {
+      writeFileSync(join(out, `${name}.log`), execFileSync('docker', ['logs', name], { stdio: ['ignore', 'pipe', 'pipe'] }));
+    } catch {
+      /* not there */
+    }
+}
+
 export function removeContainers() {
   for (const name of containers)
     try {
@@ -75,6 +85,7 @@ export async function start() {
   removeContainers();
   // The development realm, but for this web address.
   const realm = mkdtempSync(join(tmpdir(), 'casedesk-e2e-'));
+  chmodSync(realm, 0o755); // created private; Keycloak's container runs as another user
   writeFileSync(
     join(realm, 'gsm-casedesk-realm.json'),
     readFileSync(join(root, 'infrastructure/keycloak/gsm-casedesk-realm.json'), 'utf8').replaceAll('http://localhost:3000', WEB),

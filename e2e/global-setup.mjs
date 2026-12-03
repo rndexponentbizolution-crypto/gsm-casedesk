@@ -1,4 +1,4 @@
-import { removeContainers, start } from './stack.mjs';
+import { removeContainers, saveLogs, start } from './stack.mjs';
 
 export default async function setup() {
   try {
@@ -6,6 +6,7 @@ export default async function setup() {
     process.env.E2E_ADMIN_PASSWORD = password;
     return stop;
   } catch (error) {
+    saveLogs();
     removeContainers();
     throw error;
   }
