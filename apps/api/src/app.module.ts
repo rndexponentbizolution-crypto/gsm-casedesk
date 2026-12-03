@@ -11,6 +11,7 @@ import { AuditService } from './audit.service';
 import { AuthGuard, TokenVerifier } from './auth';
 import { MessagingController } from './messaging.controller';
 import { MessagingService } from './messaging.service';
+import { MonitorController, MonitorService } from './monitor';
 import { PrismaService } from './prisma.service';
 import { RetentionService } from './retention';
 import { RoutingService } from './routing';
@@ -32,13 +33,14 @@ import { MetaClient } from './whatsapp';
       },
     ]),
   ],
-  controllers: [AppController, AdminController, MessagingController],
+  controllers: [AppController, AdminController, MessagingController, MonitorController],
   providers: [
     AdminService,
     AppService,
     KeycloakAdmin,
     AuditService,
     MessagingService,
+    MonitorService,
     PrismaService,
     RetentionService,
     RoutingService,

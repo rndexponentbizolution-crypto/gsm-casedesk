@@ -57,6 +57,6 @@ See [PRODUCTION.md](PRODUCTION.md) for the go-live runbook.
 
 ## Operations
 - Back up PostgreSQL (both the `casedesk` and `keycloak` databases) before upgrades.
-- Monitor `/health`, the Operations page, and run `npm run audit:verify` nightly.
+- Monitor `/health` and set `ALERT_WEBHOOK_URL` (see PRODUCTION.md, step 7). The audit trail is checked daily.
 - Use HTTPS and keep PostgreSQL, Redis, Keycloak's admin console and MinIO off the public network.
 - Never deploy real customer data before MTN security and compliance approval.

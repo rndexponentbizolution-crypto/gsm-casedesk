@@ -301,6 +301,19 @@ export function useOperations() {
   });
 }
 
+export type Alert = { id: string; kind: "SLA" | "QUEUE" | "DELIVERY" | "SYSTEM"; text: string; ticketId: string | null; createdAt: string; sentAt: string | null };
+
+/** What CaseDesk has raised alerts about; `chat` is whether a chat webhook is set up. */
+export function useAlerts() {
+  const { identity, can } = useIdentity();
+  return useQuery({
+    queryKey: ["alerts", identity.id],
+    queryFn: () => apiFetch<{ chat: boolean; alerts: Alert[] }>("/api/alerts"),
+    enabled: can("operations.manage"),
+    refetchInterval: 15_000,
+  });
+}
+
 /** An approved template from the WhatsApp Business Account (see the API's whatsapp.ts). */
 export type WhatsAppTemplate = {
   name: string;

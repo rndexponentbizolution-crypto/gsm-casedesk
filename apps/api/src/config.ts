@@ -87,6 +87,11 @@ export function validateConfig(env: NodeJS.ProcessEnv = process.env): {
   else if (alertUrl && production && !alertUrl.startsWith('https://'))
     warnings.push('ALERT_WEBHOOK_URL is not https.');
 
+  if (production && !alertUrl)
+    warnings.push(
+      'ALERT_WEBHOOK_URL is not set: SLA, delivery and security alerts only appear in CaseDesk, not in chat.',
+    );
+
   if (production) {
     if (!env.WEB_ORIGIN?.trim())
       warnings.push(

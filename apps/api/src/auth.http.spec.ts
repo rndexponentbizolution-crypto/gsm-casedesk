@@ -39,6 +39,7 @@ const fakeTokens = {
 const PROTECTED: Array<['get' | 'post' | 'patch', string]> = [
   ['get', '/api/me'],
   ['get', '/api/me/availability'],
+  ['get', '/api/alerts'],
   ['post', '/api/me/availability'],
   ['post', '/api/staff/s1/reset-authenticator'],
   ['get', '/api/dashboard'],

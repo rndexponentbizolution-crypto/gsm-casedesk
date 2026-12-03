@@ -4,24 +4,29 @@ import { Siren, X } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useTickets, type Ticket } from "@/lib/api";
-import { awaitingReply, isOpen } from "@/lib/format";
+import { awaitingReply, isOpen, slaState } from "@/lib/format";
 import { useIdentity } from "@/lib/identity";
+import { useNow } from "@/lib/use-now";
 
-type Toast = { id: string; reference: string; agent: string; store: string | null | undefined; href: string };
+type Toast = { id: string; title: string; note: string; reference: string; agent: string; store: string | null | undefined; href: string };
 
 /**
  * "pin reset end" flow: notify the assigned operator of a new PIN reset with
- * its 5-minute SLA. Supervisors are told about every routed PIN reset.
+ * its 5-minute SLA, and when a ticket is about to miss (or has missed) its SLA.
+ * Supervisors are told about every ticket.
  */
 export function NewTicketAlerts() {
   const { identity, isSupervisor } = useIdentity();
   const tickets = useTickets();
+  const now = useNow(5_000);
   const seen = useRef<Set<string> | null>(null);
+  const seenSla = useRef<Set<string> | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   // Reset what counts as "already seen" when switching identity.
   useEffect(() => {
     seen.current = null;
+    seenSla.current = null;
     setToasts([]);
   }, [identity.id]);
 
@@ -41,6 +46,8 @@ export function NewTicketAlerts() {
     setToasts((list) => [
       ...fresh.map((ticket) => ({
         id: ticket.id,
+        title: "New PIN reset request",
+        note: "Process within 5 minutes. Check MSISDN, NRC and live photo, then call.",
         reference: ticket.reference,
         agent: ticket.agent.name,
         store: ticket.agent.storeName,
@@ -49,6 +56,35 @@ export function NewTicketAlerts() {
       ...list,
     ].slice(0, 3));
   }, [tickets.data, identity.id, isSupervisor]);
+
+  // SLA about to be missed, or missed: each is announced once per deadline.
+  useEffect(() => {
+    if (!tickets.data || !now) return;
+    const current = tickets.data
+      .filter((ticket) => isSupervisor || ticket.assignedUserId === identity.id)
+      .map((ticket) => ({ ticket, level: slaState(ticket, now).level }))
+      .filter(({ level }) => level === "soon" || level === "breached")
+      .map(({ ticket, level }) => ({ ticket, level, key: `${level}:${ticket.id}:${ticket.slaDueAt}` }));
+    if (seenSla.current === null) {
+      seenSla.current = new Set(current.map((item) => item.key));
+      return;
+    }
+    const fresh = current.filter((item) => !seenSla.current!.has(item.key));
+    fresh.forEach((item) => seenSla.current!.add(item.key));
+    if (!fresh.length) return;
+    setToasts((list) => [
+      ...fresh.map(({ ticket, level, key }) => ({
+        id: key,
+        title: level === "soon" ? "SLA about to be missed" : "SLA missed",
+        note: level === "soon" ? "Act on this ticket now." : "This ticket is overdue.",
+        reference: ticket.reference,
+        agent: ticket.agent.name,
+        store: ticket.agent.storeName,
+        href: `${isSupervisor ? "/tickets/all" : "/tickets"}?ticket=${ticket.id}`,
+      })),
+      ...list,
+    ].slice(0, 3));
+  }, [tickets.data, now, identity.id, isSupervisor]);
 
   // Waiting count in the tab title, so it's visible from other tabs.
   useEffect(() => {
@@ -72,12 +108,12 @@ export function NewTicketAlerts() {
             <Siren size={18} aria-hidden />
           </span>
           <div className="min-w-0 flex-1">
-            <p className="text-sm font-semibold text-slate-900">New PIN reset request</p>
+            <p className="text-sm font-semibold text-slate-900">{toast.title}</p>
             <p className="truncate text-xs text-slate-600">
               {toast.agent}
               {toast.store ? ` · ${toast.store}` : ""} · <span className="font-mono">{toast.reference}</span>
             </p>
-            <p className="mt-1 text-[11px] font-medium text-red-700">Process within 5 minutes. Check MSISDN, NRC and live photo, then call.</p>
+            <p className="mt-1 text-[11px] font-medium text-red-700">{toast.note}</p>
             <Link href={toast.href} onClick={() => setToasts((list) => list.filter((item) => item.id !== toast.id))} className="mt-2 inline-block text-xs font-semibold text-slate-900 underline underline-offset-2">
               Open queue
             </Link>

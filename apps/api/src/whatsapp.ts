@@ -459,6 +459,11 @@ export class MetaClient {
     return body;
   }
 
+  /** Throws if Meta can't be reached or refuses our token or phone number. */
+  async checkConnection() {
+    await this.call(`${this.phoneNumberId}?fields=id`, { method: 'GET' });
+  }
+
   /** Sends a message body built by textMessage() or a media message; returns the wamid. */
   async send(message: Obj): Promise<string> {
     const body = await this.call(`${this.phoneNumberId}/messages`, {

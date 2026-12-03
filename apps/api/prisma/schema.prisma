@@ -139,6 +139,7 @@ model Ticket {
   @@index([status, teamId])
   @@index([lastMessageAt])
   @@index([queryType, status])
+  @@index([slaDueAt])
 }
 
 model TicketAssignment {
@@ -276,6 +277,25 @@ model AuditCheckpoint {
   createdAt     DateTime @default(now())
 
   @@index([purgedThrough])
+}
+
+/// Something people were (or are to be) told about; see src/monitor.ts. No relation to
+/// Ticket on purpose: alerts outlive tickets and are deleted after 30 days.
+model Alert {
+  id            String    @id @default(uuid())
+  /// What it is about, so it is announced once. "condition:..." = still going on.
+  key           String    @unique
+  /// SLA | QUEUE | DELIVERY | SYSTEM, or MARKER (bookkeeping, never shown)
+  kind          String
+  text          String
+  ticketId      String?
+  createdAt     DateTime  @default(now())
+  /// When it was posted to ALERT_WEBHOOK_URL
+  sentAt        DateTime?
+  nextAttemptAt DateTime  @default(now())
+
+  @@index([sentAt, nextAttemptAt])
+  @@index([createdAt])
 }
 
 /// A number that messaged the WhatsApp line without being an active registered field
