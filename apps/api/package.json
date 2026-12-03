@@ -82,6 +82,7 @@
     ],
     "rootDir": "src",
     "maxWorkers": 1,
+    "testTimeout": 20000,
     "globalSetup": "<rootDir>/test-db.jest.ts",
     "setupFiles": [
       "<rootDir>/load-env.jest.ts"

@@ -309,7 +309,10 @@ export type WhatsAppTemplate = {
   header: string | null;
   body: string;
   footer: string | null;
-  params: string[];
+  /** Set when the header is a file, supplied with each send. */
+  headerMedia: "image" | "video" | "document" | null;
+  /** What to fill in, in the order the API expects the values. */
+  fields: Array<{ part: "header" | "body" | "button"; key: string; label: string; index?: number; text?: string; url?: string }>;
   named: boolean;
   sendable: boolean;
   reason: string | null;
@@ -369,7 +372,6 @@ function useAfterWrite() {
 }
 
 export function useReply(ticketId: string) {
-  const { identity } = useIdentity();
   const afterWrite = useAfterWrite();
   return useMutation({
     mutationFn: (input: { text: string; templateId?: string }) =>
@@ -379,7 +381,6 @@ export function useReply(ticketId: string) {
 }
 
 export function useChangeStatus(ticketId: string) {
-  const { identity } = useIdentity();
   const afterWrite = useAfterWrite();
   return useMutation({
     mutationFn: (status: TicketStatus) =>
@@ -389,7 +390,6 @@ export function useChangeStatus(ticketId: string) {
 }
 
 export function useReassign(ticketId: string) {
-  const { identity } = useIdentity();
   const afterWrite = useAfterWrite();
   return useMutation({
     mutationFn: (userId: string) =>
@@ -399,7 +399,6 @@ export function useReassign(ticketId: string) {
 }
 
 export function useUpdateCase(ticketId: string) {
-  const { identity } = useIdentity();
   const afterWrite = useAfterWrite();
   return useMutation({
     mutationFn: (patch: { queryType?: string; details?: Partial<CaseDetails> }) =>
@@ -408,16 +407,26 @@ export function useUpdateCase(ticketId: string) {
   });
 }
 
-/** Send a file (with an optional caption) to the field agent on WhatsApp. */
+/** Send an approved WhatsApp template; `file` fills a media header. */
 export function useSendTemplate(ticketId: string) {
   const afterWrite = useAfterWrite();
   return useMutation({
-    mutationFn: (input: { name: string; language: string; values: string[] }) =>
-      apiFetch<Ticket>(`/api/tickets/${ticketId}/template`, { method: "POST", body: JSON.stringify(input) }),
+    mutationFn: ({ file, ...input }: { name: string; language: string; values: string[]; file?: File }) => {
+      let body: FormData | string = JSON.stringify(input);
+      if (file) {
+        body = new FormData();
+        body.append("name", input.name);
+        body.append("language", input.language);
+        body.append("values", JSON.stringify(input.values));
+        body.append("file", file);
+      }
+      return apiFetch<Ticket>(`/api/tickets/${ticketId}/template`, { method: "POST", body });
+    },
     onSuccess: (ticket) => afterWrite(ticket),
   });
 }
 
+/** Send a file (with an optional caption) to the field agent on WhatsApp. */
 export function useSendMedia(ticketId: string) {
   const afterWrite = useAfterWrite();
   return useMutation({

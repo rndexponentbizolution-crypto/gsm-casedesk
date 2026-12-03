@@ -382,7 +382,11 @@ describe('Live messaging', () => {
       header: null,
       body: 'Hi {{1}}, we need more information on case {{2}}.',
       footer: 'GSM Back Office',
-      params: ['1', '2'],
+      headerMedia: null,
+      fields: [
+        { part: 'body', key: '1', label: '{{1}}' },
+        { part: 'body', key: '2', label: '{{2}}' },
+      ],
       named: false,
       sendable: true,
       reason: null,
@@ -423,6 +427,42 @@ describe('Live messaging', () => {
     expect(types).toEqual(
       expect.arrayContaining(['TEMPLATE_SUBMITTED', 'MESSAGE_SENT']),
     );
+
+    // A template with a document header, a body variable and a link variable.
+    const form: WhatsAppTemplate = {
+      ...template,
+      name: 'form',
+      body: 'Hi {{1}}',
+      footer: null,
+      headerMedia: 'document',
+      fields: [
+        { part: 'body', key: '1', label: '{{1}}' },
+        { part: 'button', key: '1', label: 'Open', index: 1, text: 'Open', url: 'https://x.example/{{1}}' },
+      ],
+    };
+    const pdf = { buffer: Buffer.from('%PDF'), originalname: 'form.pdf', mimetype: 'application/pdf' };
+    await expect(app.sendTemplate(assignee, id, form, ['J', 'A1'])).rejects.toThrow(/needs a file/);
+    await expect(
+      app.sendTemplate(assignee, id, form, ['J', 'A1'], { ...pdf, mimetype: 'image/png' }),
+    ).rejects.toThrow(/needs a file of type document/);
+    const sent = await app.sendTemplate(assignee, id, form, ['J', 'A1'], pdf);
+    expect(sent.messages.at(-1)).toMatchObject({
+      body: 'Hi J\n\nOpen: https://x.example/A1',
+      mediaType: 'document',
+      attachments: [expect.objectContaining({ name: 'form.pdf' })],
+    });
+    await messaging.tick();
+    expect(meta.uploads).toEqual(['form.pdf']);
+    expect(meta.sent.at(-1)).toMatchObject({
+      type: 'template',
+      template: {
+        components: [
+          { type: 'header', parameters: [{ type: 'document', document: { id: 'META-MEDIA-1', filename: 'form.pdf' } }] },
+          { type: 'body', parameters: [{ type: 'text', text: 'J' }] },
+          { type: 'button', sub_type: 'url', index: '1', parameters: [{ type: 'text', text: 'A1' }] },
+        ],
+      },
+    });
 
     // The field agent answers: the window reopens and free text works again.
     await inbound({ type: 'text', text: { body: 'Yes, here' } });

@@ -278,8 +278,17 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
 
   private async send(payload: OutboundPayload) {
     if (payload.kind === 'text') return this.meta.send(textMessage(payload));
-    if (payload.kind === 'template')
-      return this.meta.send(templateMessage(payload));
+    if (payload.kind === 'template') {
+      const header = payload.headerFile;
+      const id = header
+        ? await this.meta.uploadMedia(
+            await this.storage.get(header.storageKey),
+            header.mimeType,
+            header.filename,
+          )
+        : undefined;
+      return this.meta.send(templateMessage(payload, id));
+    }
     const file = await this.storage.get(payload.storageKey);
     const mediaId = await this.meta.uploadMedia(file, payload.mimeType, payload.filename);
     const media: Record<string, string> = { id: mediaId };

@@ -22,6 +22,16 @@ const upload = FileInterceptor('file', {
   limits: { fileSize: MAX_MEDIA_BYTES, files: 1 },
 });
 
+/** Multipart fields arrive as strings. */
+function jsonArray(value: unknown): unknown {
+  if (typeof value !== 'string') return value ?? [];
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    throw new BadRequestException('values must be a JSON array');
+  }
+}
+
 /** RFC 6266 filename, safe for any characters. */
 const disposition = (name: string) =>
   `attachment; filename="${name.replace(/[^\w.\- ]+/g, '_')}"; filename*=UTF-8''${encodeURIComponent(name)}`;
@@ -87,11 +97,16 @@ export class AppController {
     return this.templates.list(actor, fresh === '1' || fresh === 'true');
   }
 
-  /** Send an approved template; `values` fill its variables in order. */
+  /**
+   * Send an approved template; `values` fill its fields in order. JSON, or multipart
+   * (with `values` as a JSON array and a "file") when the template has a file header.
+   */
   @Post('api/tickets/:id/template')
+  @UseInterceptors(upload)
   async sendTemplate(
     @CurrentActor() actor: Actor,
     @Param('id') id: string,
+    @UploadedFile() file: Express.Multer.File | undefined,
     @Body() body: { name?: string; language?: string; values?: unknown },
   ) {
     if (typeof body?.name !== 'string' || typeof body?.language !== 'string')
@@ -102,9 +117,9 @@ export class AppController {
     const { template, values } = await this.templates.resolve(
       body.name,
       body.language,
-      body.values ?? [],
+      jsonArray(body.values),
     );
-    return this.app.sendTemplate(actor, id, template, values);
+    return this.app.sendTemplate(actor, id, template, values, file);
   }
 
   /** Send a file (multipart field "file", optional "caption") to the field agent. */

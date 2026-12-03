@@ -15,7 +15,7 @@ const lusakaDay = (nowMs: number) => new Date(nowMs + 2 * 3600_000).toISOString(
 const RANGES = [7, 14, 30] as const;
 
 export function ReportsView() {
-  const { identity, can } = useIdentity();
+  const { can } = useIdentity();
   const canExport = can("reports.export");
   const reports = useReports();
   const [range, setRange] = useState<(typeof RANGES)[number]>(14);

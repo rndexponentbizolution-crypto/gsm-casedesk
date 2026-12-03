@@ -45,6 +45,7 @@ import { StorageService } from './storage';
 import {
   type OutboundPayload,
   renderTemplate,
+  templateValues,
   type WhatsAppTemplate,
 } from './whatsapp';
 
@@ -215,6 +216,13 @@ export const SENDABLE_MEDIA: Record<string, 'image' | 'document' | 'audio' | 'vi
 };
 /** WhatsApp's documented upload limits are 5 MB for images, 16 MB for audio/video, 100 MB for documents; CaseDesk caps everything at 16 MB. */
 export const MAX_MEDIA_BYTES = 16 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+
+export interface UploadedMedia {
+  buffer: Buffer;
+  originalname: string;
+  mimetype: string;
+}
 
 /** Digits-only and "+digits" forms of a phone number, for matching stored numbers. */
 const phoneForms = (phone: string) => {
@@ -667,10 +675,16 @@ export class AppService {
             name: wa.template.name,
             language: wa.template.language,
             named: wa.template.named,
-            params: wa.template.params.map((key, index) => ({
-              key,
-              value: wa.values[index],
-            })),
+            ...templateValues(wa.template, wa.values),
+            headerFile:
+              file && wa.template.headerMedia
+                ? {
+                    mediaType: wa.template.headerMedia,
+                    storageKey: file.storageKey!,
+                    mimeType: file.mimeType,
+                    filename: file.name,
+                  }
+                : undefined,
           }
         : file
           ? {
@@ -1409,12 +1423,27 @@ export class AppService {
     id: string,
     template: WhatsAppTemplate,
     values: string[],
+    upload?: UploadedMedia,
   ) {
     const user = actor.id;
     requirePermission(actor, 'tickets.reply');
     const ticket = await this.loadAuthorised(actor, id);
     if (CLOSED_STATES.includes(ticket.status))
       throw new BadRequestException('Reopen the case before replying');
+    const wanted = template.headerMedia;
+    if (wanted) {
+      if (!upload?.buffer?.length)
+        throw new BadRequestException(
+          `"${template.name}" needs a file (${wanted}) for its header`,
+        );
+      if (SENDABLE_MEDIA[upload.mimetype] !== wanted)
+        throw new BadRequestException(
+          `"${template.name}" needs a file of type ${wanted}, not ${upload.mimetype || 'unknown'}`,
+        );
+    }
+    const file = wanted
+      ? { ...(await this.acceptFile(id, user, upload!)), mediaType: wanted }
+      : undefined;
     await this.prisma.$transaction(async (tx) => {
       await this.audits.lock(tx);
       const now = new Date();
@@ -1429,6 +1458,7 @@ export class AppService {
         sender: user,
         createdAt: now,
         whatsappTemplate: { template, values },
+        file,
       });
       const status: TicketStatus =
         ticket.status === 'ASSIGNED' ? 'IN_PROGRESS' : ticket.status;
@@ -1467,26 +1497,15 @@ export class AppService {
     return this.toDto((await this.loadTicket(id))!);
   }
 
-  /** Staff send a file (with an optional caption) to the field agent. */
-  async sendMedia(actor: Access,
-    id: string,
-    file: { buffer: Buffer; originalname: string; mimetype: string } | undefined,
-    caption?: string,
-  ) {
-    const user = actor.id;
-    requirePermission(actor, 'tickets.reply');
-    const ticket = await this.loadAuthorised(actor, id);
-    if (!file?.buffer?.length) throw new BadRequestException('A file is required');
-    if (CLOSED_STATES.includes(ticket.status))
-      throw new BadRequestException('Reopen the case before replying');
-    await this.requireServiceWindow(id, ticket.agent.name);
-    const mediaType = SENDABLE_MEDIA[file.mimetype];
-    if (!mediaType)
-      throw new BadRequestException(
-        `Files of type ${file.mimetype || 'unknown'} can't be sent on WhatsApp`,
-      );
+  /** Stores and scans a file staff are sending; refuses what must not go out. */
+  private async acceptFile(id: string, user: string, file: UploadedMedia) {
     if (file.buffer.length > MAX_MEDIA_BYTES)
       throw new BadRequestException('Files must be 16 MB or smaller');
+    if (
+      SENDABLE_MEDIA[file.mimetype] === 'image' &&
+      file.buffer.length > MAX_IMAGE_BYTES
+    )
+      throw new BadRequestException('Images must be 5 MB or smaller');
     const stored = await this.storeFile(
       file.buffer,
       file.originalname,
@@ -1505,6 +1524,28 @@ export class AppService {
       throw new BadRequestException(
         'The file could not be virus-scanned; try again shortly',
       );
+    return stored;
+  }
+
+  /** Staff send a file (with an optional caption) to the field agent. */
+  async sendMedia(actor: Access,
+    id: string,
+    file: UploadedMedia | undefined,
+    caption?: string,
+  ) {
+    const user = actor.id;
+    requirePermission(actor, 'tickets.reply');
+    const ticket = await this.loadAuthorised(actor, id);
+    if (!file?.buffer?.length) throw new BadRequestException('A file is required');
+    if (CLOSED_STATES.includes(ticket.status))
+      throw new BadRequestException('Reopen the case before replying');
+    await this.requireServiceWindow(id, ticket.agent.name);
+    const mediaType = SENDABLE_MEDIA[file.mimetype];
+    if (!mediaType)
+      throw new BadRequestException(
+        `Files of type ${file.mimetype || 'unknown'} can't be sent on WhatsApp`,
+      );
+    const stored = await this.acceptFile(id, user, file);
     const text = caption?.trim().slice(0, 1024) ?? '';
     await this.prisma.$transaction(async (tx) => {
       await this.audits.lock(tx);

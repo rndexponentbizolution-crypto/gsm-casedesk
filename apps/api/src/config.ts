@@ -81,6 +81,12 @@ export function validateConfig(env: NodeJS.ProcessEnv = process.env): {
     problems.push((error as Error).message);
   }
 
+  const alertUrl = env.ALERT_WEBHOOK_URL?.trim();
+  if (alertUrl && !URL.canParse(alertUrl))
+    problems.push('ALERT_WEBHOOK_URL is not a valid URL.');
+  else if (alertUrl && production && !alertUrl.startsWith('https://'))
+    warnings.push('ALERT_WEBHOOK_URL is not https.');
+
   if (production) {
     if (!env.WEB_ORIGIN?.trim())
       warnings.push(

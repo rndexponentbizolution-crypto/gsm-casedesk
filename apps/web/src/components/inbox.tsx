@@ -16,7 +16,6 @@ import {
   Paperclip,
   Inbox as InboxIcon,
   MapPin,
-  MessageSquarePlus,
   PanelRightClose,
   PanelRightOpen,
   Phone,

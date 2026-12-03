@@ -78,21 +78,23 @@ export class TemplatesService {
         template.reason ?? 'Template not supported',
       );
     const given = Array.isArray(values) ? values : [];
-    if (given.length !== template.params.length)
+    if (given.length !== template.fields.length)
       throw new BadRequestException(
-        `"${name}" needs ${template.params.length} value(s), got ${given.length}`,
+        `"${name}" needs ${template.fields.length} value(s), got ${given.length}`,
       );
     const cleaned = given.map((value, index) => {
       const text = typeof value === 'string' ? value.trim() : '';
-      const label = template.params[index];
-      if (!text) throw new BadRequestException(`Fill in {{${label}}}`);
+      const { label, part } = template.fields[index];
+      if (!text) throw new BadRequestException(`Fill in ${label}`);
       // Meta rejects parameters with new lines, tabs or more than 4 spaces in a row.
       if (/[\n\t]| {5,}/.test(text))
         throw new BadRequestException(
-          `{{${label}}} can't contain line breaks, tabs or long runs of spaces`,
+          `${label} can't contain line breaks, tabs or long runs of spaces`,
         );
-      if (text.length > 1024)
-        throw new BadRequestException(`{{${label}}} is too long`);
+      if (part === 'button' && /\s/.test(text))
+        throw new BadRequestException(`${label} can't contain spaces`);
+      if (text.length > (part === 'header' ? 60 : 1024))
+        throw new BadRequestException(`${label} is too long`);
       return text;
     });
     return { template, values: cleaned };

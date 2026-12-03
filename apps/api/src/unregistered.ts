@@ -5,6 +5,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { randomUUID } from 'crypto';
+import { lastDigits, sendAlert } from './alerts';
 import { AuditService } from './audit.service';
 import { messagingMode } from './config';
 import { reportError } from './instrument';
@@ -105,6 +106,10 @@ export class UnregisteredSendersService {
       metaBlocked,
       ...(metaBlockError ? { metaBlockError } : {}),
     });
+    // Not awaited: a slow chat service must not hold up the message queue.
+    void sendAlert(
+      `CaseDesk blocked ${lastDigits(phone)}, a number that is not on the allowlist, after ${sender.messageCount} messages${metaBlockError ? ' (WhatsApp refused the block; CaseDesk ignores it)' : ''}. Review it under Field agents.`,
+    );
     this.log.warn(
       `Blocked unregistered number ${phone} after ${sender.messageCount} messages`,
     );

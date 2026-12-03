@@ -537,7 +537,7 @@ function StaffCard({ member, catalog, isSelf, openTickets, onPassword }: { membe
             </select>
           </Field>
           <PermissionPicker role={role} value={permissions} onChange={setPermissions} catalog={catalog} locked={isSelf ? ["staff.manage"] : []} />
-          {isSelf && <p className="text-xs text-slate-500">You can't change your own role or remove your own staff access; another administrator can.</p>}
+          {isSelf && <p className="text-xs text-slate-500">You can&apos;t change your own role or remove your own staff access; another administrator can.</p>}
           <div className="flex gap-2">
             <Button variant="primary" size="sm" loading={update.isPending} onClick={save}>
               Save access
