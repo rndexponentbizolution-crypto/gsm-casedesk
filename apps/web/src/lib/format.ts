@@ -162,6 +162,7 @@ const AUDIT_LABEL: Record<string, string> = {
   TICKET_CREATED: "Ticket created",
   TICKET_ASSIGNED: "Assigned",
   TICKET_REASSIGNED: "Reassigned",
+  TICKET_RELEASED: "Returned to the queue",
   MESSAGE_RECEIVED: "Message received",
   REPLY_SUBMITTED: "Reply submitted",
   TEMPLATE_SUBMITTED: "WhatsApp template sent",
@@ -199,6 +200,7 @@ export function describeAudit(type: string, metadata: Record<string, unknown>, n
   const name = (id: unknown) => (typeof id === "string" ? names.get(id) ?? id : "—");
   if (type === "TICKET_ASSIGNED") return `${label} to ${name(metadata.userId)}`;
   if (type === "TICKET_REASSIGNED") return `${label} from ${name(metadata.from)} to ${name(metadata.to)}`;
+  if (type === "TICKET_RELEASED") return `${label} from ${name(metadata.from)}`;
   if (type === "TICKET_ESCALATED" && typeof metadata.subject === "string") return `${label}: ${metadata.subject}`;
   if (type === "BOT_QUERY_SELECTED" && typeof metadata.queryType === "string") return `Bot: ${metadata.queryType === "PIN_RESET" ? "PIN reset" : metadata.queryType} selected`;
   if (type === "TICKET_STATUS_CHANGED" && typeof metadata.to === "string")

@@ -13,6 +13,7 @@ import { MessagingController } from './messaging.controller';
 import { MessagingService } from './messaging.service';
 import { PrismaService } from './prisma.service';
 import { RetentionService } from './retention';
+import { RoutingService } from './routing';
 import { ScannerService } from './scanner';
 import { StorageService } from './storage';
 import { TemplatesService } from './templates';
@@ -40,6 +41,7 @@ import { MetaClient } from './whatsapp';
     MessagingService,
     PrismaService,
     RetentionService,
+    RoutingService,
     ScannerService,
     StorageService,
     TemplatesService,

@@ -40,6 +40,10 @@ Permissions (each person: role defaults, plus grants, minus revokes):
 
 Safeguards: nobody can remove their own staff-management access or deactivate themselves, and CaseDesk refuses any change that would leave nobody able to manage staff. Every account change is audited; temporary passwords are never stored or logged.
 
+Lost phone: **Reset authenticator** under Staff & access removes the old authenticator app, and issues a one-time password. Nobody can reset their own; keep at least two administrators.
+
+Ticket routing: a new PIN reset goes to the least-loaded available back-office person below their capacity. Staff switch themselves between Available and Away in the top bar. When nobody can take a ticket it waits as Unassigned, and is handed out (most urgent first) within about 10 seconds of someone becoming available or finishing a ticket. Deactivating someone, or removing their permission to work tickets, puts their open tickets back in the queue. A supervisor can still assign past someone's capacity by hand.
+
 Break-glass tools (`npm run staff -- ...`, or `node dist/cli/staff.js ...` in the container): `list`, `bootstrap-admin` (only while no administrator exists), `deactivate`, `reactivate`.
 
 ## Meta WhatsApp

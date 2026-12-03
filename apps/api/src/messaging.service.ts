@@ -171,10 +171,10 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
 
   async processInbound() {
     const rows = await this.prisma.$queryRaw<InboundRow[]>`
-      UPDATE "InboundWebhookEvent" SET status = 'PROCESSING', "lockedAt" = now()
+      UPDATE "InboundWebhookEvent" SET status = 'PROCESSING', "lockedAt" = (now() AT TIME ZONE 'UTC')
       WHERE id IN (
         SELECT id FROM "InboundWebhookEvent"
-        WHERE status = 'RECEIVED' AND "nextAttemptAt" <= now()
+        WHERE status = 'RECEIVED' AND "nextAttemptAt" <= (now() AT TIME ZONE 'UTC')
         ORDER BY "createdAt" LIMIT ${BATCH}
         FOR UPDATE SKIP LOCKED)
       RETURNING id, "providerId", "rawPayload", "retryCount", "createdAt"`;
@@ -256,10 +256,10 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
 
   async processOutbox() {
     const rows = await this.prisma.$queryRaw<OutboxRow[]>`
-      UPDATE "OutboundMessageOutbox" SET status = 'SENDING', "updatedAt" = now()
+      UPDATE "OutboundMessageOutbox" SET status = 'SENDING', "updatedAt" = (now() AT TIME ZONE 'UTC')
       WHERE id IN (
         SELECT id FROM "OutboundMessageOutbox"
-        WHERE status = 'PENDING' AND "nextAttemptAt" <= now()
+        WHERE status = 'PENDING' AND "nextAttemptAt" <= (now() AT TIME ZONE 'UTC')
         ORDER BY "createdAt" LIMIT ${BATCH}
         FOR UPDATE SKIP LOCKED)
       RETURNING id, "messageId", payload, "retryCount"`;

@@ -49,12 +49,12 @@ export class UnregisteredSendersService {
     // One atomic increment, so concurrent workers count every message exactly once.
     const [sender] = await this.prisma.$queryRaw<
       Array<{ id: string; messageCount: number; blockedAt: Date | null }>
-    >`INSERT INTO "UnregisteredSender" (id, phone, "messageCount", "lastText")
-      VALUES (${randomUUID()}, ${phone}, 1, ${text?.slice(0, 200) ?? null})
+    >`INSERT INTO "UnregisteredSender" (id, phone, "messageCount", "lastText", "firstMessageAt", "lastMessageAt")
+      VALUES (${randomUUID()}, ${phone}, 1, ${text?.slice(0, 200) ?? null}, (now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC'))
       ON CONFLICT (phone) DO UPDATE SET
         "messageCount" = "UnregisteredSender"."messageCount" + 1,
         "lastText" = COALESCE(EXCLUDED."lastText", "UnregisteredSender"."lastText"),
-        "lastMessageAt" = now()
+        "lastMessageAt" = (now() AT TIME ZONE 'UTC')
       RETURNING id, "messageCount", "blockedAt"`;
 
     // Blocked already: say nothing more (Meta normally stops these arriving at all).

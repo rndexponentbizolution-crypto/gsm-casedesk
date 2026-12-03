@@ -512,7 +512,7 @@ export function useUpdateStaff() {
   const invalidate = useInvalidate("staff", "dashboard", "tickets");
   return useMutation({
     mutationFn: ({ id, ...input }: StaffInput & { id: string }) =>
-      apiFetch<{ staff: StaffMember; openTicketsToReassign: number }>(`/api/staff/${id}`, { method: "PATCH", body: JSON.stringify(input) }),
+      apiFetch<{ staff: StaffMember; ticketsReleased: number }>(`/api/staff/${id}`, { method: "PATCH", body: JSON.stringify(input) }),
     onSuccess: invalidate,
   });
 }
@@ -520,6 +520,38 @@ export function useUpdateStaff() {
 export function useResetPassword() {
   return useMutation({
     mutationFn: (id: string) => apiFetch<{ temporaryPassword: string }>(`/api/staff/${id}/reset-password`, { method: "POST" }),
+  });
+}
+
+/** Lost phone: forces a new authenticator app and issues a one-time password. */
+export function useResetAuthenticator() {
+  return useMutation({
+    mutationFn: (id: string) => apiFetch<{ temporaryPassword: string }>(`/api/staff/${id}/reset-authenticator`, { method: "POST" }),
+  });
+}
+
+/** Whether the signed-in person is taking new tickets. */
+export function useAvailability() {
+  const { identity, can } = useIdentity();
+  return useQuery({
+    queryKey: ["availability", identity.id],
+    queryFn: () => apiFetch<{ available: boolean }>("/api/me/availability"),
+    enabled: can("tickets.reply"),
+    refetchInterval: 60_000,
+  });
+}
+
+export function useSetAvailability() {
+  const { identity } = useIdentity();
+  const client = useQueryClient();
+  const invalidate = useInvalidate("staff", "dashboard", "tickets");
+  return useMutation({
+    mutationFn: (available: boolean) =>
+      apiFetch<{ available: boolean }>("/api/me/availability", { method: "POST", body: JSON.stringify({ available }) }),
+    onSuccess: (result) => {
+      client.setQueryData(["availability", identity.id], result);
+      invalidate();
+    },
   });
 }
 

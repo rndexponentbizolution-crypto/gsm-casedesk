@@ -3,6 +3,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { AppService } from './app.service';
 import { AuditService } from './audit.service';
 import { MessagingService } from './messaging.service';
+import { RoutingService } from './routing';
 import { PrismaService } from './prisma.service';
 import { ScannerService } from './scanner';
 import { StorageService } from './storage';
@@ -110,7 +111,7 @@ describe('Live messaging', () => {
   beforeAll(async () => {
     meta = new FakeMeta();
     module = await Test.createTestingModule({
-      providers: [AppService, AuditService, MessagingService, PrismaService, ScannerService, UnregisteredSendersService],
+      providers: [AppService, AuditService, MessagingService, PrismaService, RoutingService, ScannerService, UnregisteredSendersService],
     })
       .useMocker((token) => {
         if (token === StorageService) return new MemoryStorage();
@@ -252,6 +253,9 @@ describe('Live messaging', () => {
     const row = await prisma.outboundMessageOutbox.findFirstOrThrow({ where: { status: { not: 'SENT' } } });
     expect(row).toMatchObject({ status: 'PENDING', retryCount: 1 });
     expect(row.nextAttemptAt.getTime()).toBeGreaterThan(Date.now());
+    // Not due yet, whatever the database's time zone: another pass must not send it.
+    await messaging.tick();
+    expect((await prisma.outboundMessageOutbox.findUniqueOrThrow({ where: { id: row.id } })).status).toBe('PENDING');
     // The supervisor view shows it while it is retrying.
     const ops = await messaging.operations(SUP);
     expect(ops.outbound.map((o) => o.id)).toContain(row.id);
@@ -295,7 +299,7 @@ describe('Live messaging', () => {
     await app.reply(AGENT_1, id, 'Checking');
     const row = await prisma.outboundMessageOutbox.findFirstOrThrow({ where: { status: 'PENDING' } });
     // Simulate a worker that claimed it and died ten minutes ago.
-    await prisma.$executeRaw`UPDATE "OutboundMessageOutbox" SET status = 'SENDING', "updatedAt" = now() - interval '10 minutes' WHERE id = ${row.id}`;
+    await prisma.$executeRaw`UPDATE "OutboundMessageOutbox" SET status = 'SENDING', "updatedAt" = (now() AT TIME ZONE 'UTC') - interval '10 minutes' WHERE id = ${row.id}`;
     const before = meta.sent.length;
     await messaging.tick();
     expect((await prisma.outboundMessageOutbox.findUniqueOrThrow({ where: { id: row.id } })).status).toBe('AMBIGUOUS');

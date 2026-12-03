@@ -19,7 +19,7 @@ import {
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { useHealth, useTickets, useUnregisteredSenders } from "@/lib/api";
+import { useAvailability, useHealth, useSetAvailability, useTickets, useUnregisteredSenders } from "@/lib/api";
 import { awaitingReply, cn } from "@/lib/format";
 import { useIdentity, type Permission } from "@/lib/identity";
 import { NewTicketAlerts } from "./alerts";
@@ -172,8 +172,37 @@ function Topbar({ onMenu }: { onMenu: () => void }) {
         <Menu size={20} />
       </button>
       <div className="flex-1" />
+      <AvailabilityToggle />
       <IdentityMenu />
     </header>
+  );
+}
+
+/** Away stops new tickets being routed to you; the ones you have stay yours. */
+function AvailabilityToggle() {
+  const { can } = useIdentity();
+  const availability = useAvailability();
+  const change = useSetAvailability();
+  if (!can("tickets.reply") || !availability.data) return null;
+  const available = change.isPending ? change.variables : availability.data.available;
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={available}
+      aria-label="Available for new tickets"
+      disabled={change.isPending}
+      onClick={() => change.mutate(!available)}
+      title={change.isError ? "Couldn't change this. Try again." : available ? "You can be given new tickets. Click to go away." : "You won't be given new tickets. Click when you're back."}
+      className={cn(
+        "flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium disabled:opacity-60",
+        change.isError ? "border-red-300 bg-red-50 text-red-700" : available ? "border-emerald-200 bg-emerald-50 text-emerald-700" : "border-slate-200 bg-slate-100 text-slate-600",
+      )}
+    >
+      <span className={cn("h-2 w-2 rounded-full", available ? "bg-emerald-500" : "bg-slate-400")} aria-hidden />
+      {available ? "Available" : "Away"}
+      {change.isError && " (not changed)"}
+    </button>
   );
 }
 

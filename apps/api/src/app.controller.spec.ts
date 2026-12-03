@@ -6,6 +6,7 @@ import { AppService } from './app.service';
 import { AuditService } from './audit.service';
 import type { InboundInput } from './app.service';
 import { PrismaService } from './prisma.service';
+import { RoutingService } from './routing';
 import { ScannerService } from './scanner';
 import { StorageService } from './storage';
 
@@ -62,6 +63,7 @@ describe('AppController', () => {
         AppService,
         AuditService,
         PrismaService,
+        RoutingService,
         ScannerService,
         StorageService,
         TemplatesService,

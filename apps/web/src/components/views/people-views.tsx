@@ -1,13 +1,13 @@
 "use client";
 
-import { Check, Copy, FileUp, KeyRound, Lock, Pencil, Plus, Search, ShieldCheck, UserMinus, UserPlus, X } from "lucide-react";
+import { Check, Copy, FileUp, KeyRound, Smartphone, Lock, Pencil, Plus, Search, ShieldCheck, UserMinus, UserPlus, X } from "lucide-react";
 import { useMemo, useState, type FormEvent } from "react";
 import {
   useCreateStaff,
   useDashboard,
   useFieldAgents,
   usePermissionCatalog,
-  useResetPassword,
+  useResetAuthenticator, useResetPassword,
   useSaveFieldAgent,
   useStaff,
   useTickets,
@@ -453,11 +453,12 @@ function AddStaff({ catalog, onClose, onCreated }: { catalog: PermissionCatalog;
 function StaffCard({ member, catalog, isSelf, openTickets, onPassword }: { member: StaffMember; catalog: PermissionCatalog; isSelf: boolean; openTickets?: number; onPassword: (password: string) => void }) {
   const update = useUpdateStaff();
   const reset = useResetPassword();
+  const resetAuthenticator = useResetAuthenticator();
   const [editing, setEditing] = useState(false);
   const [role, setRole] = useState<Role>(member.role);
   const [permissions, setPermissions] = useState(() => new Set(member.permissions));
   const [notice, setNotice] = useState<string | null>(null);
-  const error = update.error ?? reset.error;
+  const error = update.error ?? reset.error ?? resetAuthenticator.error;
 
   const startEdit = () => {
     setRole(member.role);
@@ -469,7 +470,7 @@ function StaffCard({ member, catalog, isSelf, openTickets, onPassword }: { membe
   const setActive = (active: boolean) =>
     update.mutate(
       { id: member.id, active },
-      { onSuccess: (result) => setNotice(result.openTicketsToReassign ? `${member.name} still holds ${result.openTicketsToReassign} open ticket(s). Reassign them from All tickets.` : null) },
+      { onSuccess: (result) => setNotice(result.ticketsReleased ? `${result.ticketsReleased} open ticket(s) went back to the queue for other staff.` : null) },
     );
 
   return (
@@ -498,6 +499,18 @@ function StaffCard({ member, catalog, isSelf, openTickets, onPassword }: { membe
           <Button size="sm" variant="ghost" loading={reset.isPending} disabled={!member.active} onClick={() => reset.mutate(member.id, { onSuccess: (result) => onPassword(result.temporaryPassword) })}>
             <KeyRound size={14} aria-hidden /> Reset password
           </Button>
+          {!isSelf && (
+            <Button
+              size="sm"
+              variant="ghost"
+              title="For a lost phone: they set up a new authenticator app and choose a new password"
+              loading={resetAuthenticator.isPending}
+              disabled={!member.active}
+              onClick={() => resetAuthenticator.mutate(member.id, { onSuccess: (result) => onPassword(result.temporaryPassword) })}
+            >
+              <Smartphone size={14} aria-hidden /> Reset authenticator
+            </Button>
+          )}
           {!isSelf && (
             <Button size="sm" variant="ghost" loading={update.isPending && update.variables?.active !== undefined} onClick={() => setActive(!member.active)}>
               <UserMinus size={14} aria-hidden /> {member.active ? "Deactivate" : "Reactivate"}

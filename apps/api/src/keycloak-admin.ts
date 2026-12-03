@@ -138,6 +138,26 @@ export class KeycloakAdmin {
     await this.call('PUT', `/users/${id}/reset-password`, { type: 'password', value: password, temporary: true });
   }
 
+  /**
+   * Makes the user set up a new authenticator app at next sign-in, and removes the old
+   * one. The requirement goes on first, so a failure half-way never leaves an account
+   * that can sign in without one.
+   */
+  async resetAuthenticator(id: string) {
+    const user = (await (await this.call('GET', `/users/${id}`)).json()) as {
+      requiredActions?: string[];
+    };
+    await this.call('PUT', `/users/${id}`, {
+      ...user,
+      requiredActions: [...new Set([...(user.requiredActions ?? []), 'CONFIGURE_TOTP'])],
+    });
+    const response = await this.call('GET', `/users/${id}/credentials`);
+    const credentials = (await response.json()) as Array<{ id: string; type: string }>;
+    for (const credential of credentials)
+      if (credential.type === 'otp')
+        await this.call('DELETE', `/users/${id}/credentials/${credential.id}`);
+  }
+
   async deleteUser(id: string) {
     await this.call('DELETE', `/users/${id}`);
   }

@@ -40,6 +40,7 @@ import {
   RESPONSES,
   type ResponseEffect,
 } from './responses';
+import { RoutingService } from './routing';
 import { SERVABLE, ScannerService, type ScanStatus } from './scanner';
 import { StorageService } from './storage';
 import {
@@ -251,6 +252,7 @@ export class AppService {
     private readonly audits: AuditService,
     private readonly storage: StorageService,
     private readonly scanner: ScannerService,
+    private readonly routing: RoutingService,
   ) {}
 
   private get live() {
@@ -470,31 +472,6 @@ export class AppService {
   }
 
   // ---------- routing ----------
-
-  private async assignLeastLoaded(tx: Tx, teamId: string) {
-    const eligible = await tx.user.findMany({
-      where: { role: 'BACK_OFFICE', active: true, availability: true, teamId },
-      orderBy: { keycloakId: 'asc' },
-    });
-    if (!eligible.length) return null;
-    const loads = await Promise.all(
-      eligible.map(async (user) => ({
-        user,
-        load: await tx.ticketAssignment.count({
-          where: {
-            userId: user.id,
-            active: true,
-            ticket: { status: { notIn: CLOSED_STATES } },
-          },
-        }),
-      })),
-    );
-    loads.sort(
-      (a, b) =>
-        a.load - b.load || a.user.keycloakId.localeCompare(b.user.keycloakId),
-    );
-    return loads[0].user;
-  }
 
   private async nextReference(tx: Tx) {
     const latest = await tx.ticket.findFirst({
@@ -794,7 +771,7 @@ export class AppService {
       update: {},
       create: { name: DEFAULT_TEAM, region: 'Zambia' },
     });
-    const assignee = await this.assignLeastLoaded(tx, team.id);
+    const assignee = await this.routing.pick(tx, team.id);
     const status: TicketStatus = assignee ? 'ASSIGNED' : 'UNASSIGNED';
     const ack = RESPONSE_BY_ID.get('ack-pin-reset')!;
     const details = asDetails(ticket.details);
@@ -1995,10 +1972,20 @@ export class AppService {
   }
 }
 
-function toCsv(rows: string[][]) {
+/**
+ * Spreadsheets run cells starting with = + - @ as formulas, and some values come from
+ * outside (names, locations). A leading apostrophe makes them plain text; plain numbers
+ * and phone numbers can't be formulas and are left alone.
+ */
+const csvSafe = (value: string) =>
+  /^\s*[=+\-@]/.test(value) && !/^[+-]?\d+(\.\d+)?$/.test(value)
+    ? `'${value}`
+    : value;
+
+export function toCsv(rows: string[][]) {
   return rows
     .map((row) =>
-      row.map((value) => `"${String(value).replaceAll('"', '""')}"`).join(','),
+      row.map((value) => `"${csvSafe(String(value)).replaceAll('"', '""')}"`).join(','),
     )
     .join('\n');
 }
