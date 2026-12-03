@@ -360,6 +360,67 @@ describe('AppController', () => {
       await expect(api.dailyLog(AGENT_1)).rejects.toThrow();
     });
 
+    const routedAt = (ticketId: string, ago: number) =>
+      prisma.auditEvent.updateMany({
+        where: { ticketId, eventType: 'PIN_RESET_ROUTED' },
+        data: { createdAt: new Date(Date.now() - ago) },
+      });
+    const MINUTE = 60_000;
+
+    it('judges PIN resets on their original deadline, untouched ones included', async () => {
+      const figures = async () => {
+        const report = await api.reports(SUP);
+        return [
+          report.pinResetsWithinSla,
+          report.pinResetsMissedSla,
+          report.pinResetsMissedStillOpen,
+          report.pinResetsWithinSlaSuccessful,
+          report.pinResetsSuccessful,
+        ];
+      };
+      const id = await openPinReset();
+      expect(await figures()).toEqual([0, 0, 0, 0, 0]); // still has time
+      await routedAt(id, 6 * MINUTE);
+      expect(await figures()).toEqual([0, 1, 1, 0, 0]); // nobody touched it
+      // Escalating sets a 24-hour deadline, which must not make it on time.
+      await service.reply(SUP, id, 'Escalating', 'esc-above-threshold');
+      expect(await figures()).toEqual([0, 1, 0, 0, 0]);
+
+      const second = await openPinReset(RUTH);
+      await service.reply(SUP, second, 'Done', 'success-pin-reset');
+      expect(await figures()).toEqual([1, 1, 0, 1, 1]);
+    });
+
+    it('counts a PIN reset finished by changing its status by hand', async () => {
+      const id = await openPinReset();
+      await api.status(SUP, id, { status: 'IN_PROGRESS' });
+      await api.status(SUP, id, { status: 'RESOLVED' });
+      expect(await api.reports(SUP)).toMatchObject({
+        pinResetsWithinSla: 1,
+        pinResetsMissedSla: 0,
+      });
+    });
+
+    it('limits reports to a range of Lusaka days', async () => {
+      const id = await openPinReset();
+      // 23:30 UTC on the 9th is already the 10th in Lusaka.
+      const at = new Date('2026-03-09T23:30:00Z');
+      await prisma.ticket.update({ where: { id }, data: { createdAt: at } });
+      await prisma.message.updateMany({ data: { createdAt: at } });
+      const on = (from?: string, to?: string) => api.reports(SUP, from, to);
+      expect((await on('2026-03-09', '2026-03-09')).ticketsCreated).toBe(0);
+      const day = await on('2026-03-10', '2026-03-10');
+      expect(day.ticketsCreated).toBe(1);
+      expect(day.inboundByDate).toEqual({ '2026-03-10': 3 });
+      expect((await on('2026-03-11')).inboundMessages).toBe(0);
+      expect((await on(undefined, '2026-03-10')).ticketsCreated).toBe(1);
+      expect(await api.reportCsv(SUP, '2026-03-10')).toContain(
+        '"from","2026-03-10"',
+      );
+      await expect(on('2026-02-30')).rejects.toThrow('from must be a date');
+      await expect(on('2026-03-11', '2026-03-10')).rejects.toThrow();
+    });
+
     it('enforces invalid status transitions', async () => {
       const id = await openPinReset(RUTH);
       await expect(api.status(SUP, id, { status: 'CLOSED' })).rejects.toThrow();

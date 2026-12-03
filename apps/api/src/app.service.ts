@@ -2120,8 +2120,22 @@ export class AppService {
 
   // ---------- reporting ----------
 
-  async reports(actor: Access) {
+  /**
+   * Desk figures for Lusaka days `from` to `to`, inclusive (either may be left out):
+   * tickets created, and messages sent or received, in that time.
+   */
+  async reports(actor: Access, range: { from?: string; to?: string } = {}) {
     requirePermission(actor, 'reports.view');
+    const from = lusakaDayStart(range.from, 'from');
+    const lastDay = lusakaDayStart(range.to, 'to');
+    const until = lastDay && new Date(lastDay.getTime() + 24 * 3600_000);
+    if (from && until && from >= until)
+      throw new BadRequestException('from must not be after to');
+    // Timestamps are stored as UTC without a zone.
+    const utc = (date: Date) => date.toISOString().slice(0, -1);
+    const during = (column: Prisma.Sql) => Prisma.sql`
+      ${from ? Prisma.sql`AND ${column} >= ${utc(from)}::timestamp` : Prisma.empty}
+      ${until ? Prisma.sql`AND ${column} < ${utc(until)}::timestamp` : Prisma.empty}`;
     const [records, staff, messages] = await Promise.all([
       // One joined query: Prisma's per-relation lookups fail beyond 32,767 tickets.
       this.prisma.$queryRaw<
@@ -2129,7 +2143,8 @@ export class AppService {
           status: TicketStatus;
           queryType: string | null;
           outcome: string | null;
-          executedAt: string | null;
+          routedAt: Date | null;
+          finishedAt: Date | null;
           slaDueAt: Date | null;
           firstResponseAt: Date | null;
           resolvedAt: Date | null;
@@ -2139,7 +2154,7 @@ export class AppService {
         }>
       >`
         SELECT t.status::text, t."queryType", t.outcome,
-               t.details->>'executedAt' AS "executedAt", t."slaDueAt",
+               routed.at AS "routedAt", finished.at AS "finishedAt", t."slaDueAt",
                t."firstResponseAt", t."resolvedAt", t."createdAt",
                coalesce(f.region, team.region, '') AS region,
                holder."keycloakId" AS "assignedUserId"
@@ -2154,19 +2169,27 @@ export class AppService {
           WHERE a."ticketId" = t.id AND a.active
           ORDER BY a."createdAt" DESC LIMIT 1
         ) holder ON TRUE
-        WHERE ${this.visibilitySql(actor)}`,
+        LEFT JOIN (
+          SELECT "ticketId", min("createdAt") AS at FROM "AuditEvent"
+          WHERE "eventType" = 'PIN_RESET_ROUTED' GROUP BY 1
+        ) routed ON routed."ticketId" = t.id
+        LEFT JOIN (
+          SELECT "ticketId", min("createdAt") AS at FROM "TicketStatusHistory"
+          WHERE "toStatus" IN ('RESOLVED', 'CLOSED', 'ESCALATED') GROUP BY 1
+        ) finished ON finished."ticketId" = t.id
+        WHERE ${this.visibilitySql(actor)} ${during(Prisma.sql`t."createdAt"`)}`,
       this.backOfficeUsers(),
-      // Staff messages only: the bot's are not counted. Days are UTC, as stored.
+      // Staff messages only: the bot's are not counted. Days are Lusaka's.
       this.prisma.$queryRaw<
         Array<{ direction: string; day: string; count: number; failed: number }>
       >`
-        SELECT m.direction::text, to_char(m."createdAt", 'YYYY-MM-DD') AS day,
+        SELECT m.direction::text, to_char(m."createdAt" + interval '2 hours', 'YYYY-MM-DD') AS day,
                count(*)::int AS count,
                (count(*) FILTER (WHERE m.state = 'FAILED'))::int AS failed
         FROM "Message" m JOIN "Ticket" t ON t.id = m."ticketId"
         WHERE (m.direction = 'INBOUND'
                OR (m.direction = 'OUTBOUND' AND m.sender IS DISTINCT FROM 'bot'))
-          AND ${this.visibilitySql(actor)}
+          AND ${this.visibilitySql(actor)} ${during(Prisma.sql`m."createdAt"`)}
         GROUP BY 1, 2 ORDER BY 2`,
     ]);
     const visible = records.map((record) => ({
@@ -2174,7 +2197,6 @@ export class AppService {
       queryTypeLabel: isQueryType(record.queryType)
         ? QUERY_TYPES[record.queryType].label
         : null,
-      details: { executedAt: record.executedAt },
       slaDueAt: record.slaDueAt?.toISOString(),
       firstResponseAt: record.firstResponseAt?.toISOString(),
       resolvedAt: record.resolvedAt?.toISOString(),
@@ -2209,18 +2231,23 @@ export class AppService {
         result[value] = (result[value] ?? 0) + 1;
         return result;
       }, {});
-    const pinResets = visible.filter(
-      (ticket) => ticket.queryType === 'PIN_RESET',
-    );
-    const pinResetHandled = pinResets.filter(
-      (ticket) => ticket.details.executedAt,
-    );
-    const withinSla = pinResetHandled.filter(
-      (ticket) =>
-        ticket.slaDueAt &&
-        new Date(ticket.details.executedAt!).getTime() <=
-          new Date(ticket.slaDueAt).getTime(),
-    );
+    // Judged on the original 5 minutes: from the customer's details arriving to the
+    // first time staff resolved, closed or escalated it, however. Later outcomes and an
+    // escalation's own deadline don't count, and neither does reclassifying it.
+    const pinResets = visible
+      .filter((ticket) => ticket.routedAt)
+      .map((ticket) => {
+        const due = ticket.routedAt!.getTime() + QUERY_TYPES.PIN_RESET.slaMs!;
+        const done = ticket.finishedAt?.getTime();
+        return {
+          done,
+          within: done !== undefined && done <= due,
+          missed: (done ?? now) > due,
+          successful: ticket.outcome === 'Successful PIN reset',
+        };
+      });
+    const count = (test: (item: (typeof pinResets)[number]) => boolean) =>
+      pinResets.filter(test).length;
     return {
       ticketsCreated: visible.length,
       ticketsResolved: visible.filter((ticket) =>
@@ -2245,8 +2272,15 @@ export class AppService {
           ticket.slaDueAt &&
           new Date(ticket.slaDueAt).getTime() < now,
       ).length,
-      pinResetsHandled: pinResetHandled.length,
-      pinResetsWithinSla: withinSla.length,
+      pinResetsWithinSla: count((item) => item.within),
+      pinResetsMissedSla: count((item) => item.missed),
+      pinResetsMissedStillOpen: count(
+        (item) => item.missed && item.done === undefined,
+      ),
+      pinResetsWithinSlaSuccessful: count(
+        (item) => item.within && item.successful,
+      ),
+      pinResetsSuccessful: count((item) => item.successful),
       byQueryType: tally(
         visible.map((ticket) => ticket.queryTypeLabel ?? 'Not selected'),
       ),
@@ -2273,12 +2307,14 @@ export class AppService {
     };
   }
 
-  async reportCsv(actor: Access) {
+  async reportCsv(actor: Access, range: { from?: string; to?: string } = {}) {
     const user = actor.id;
     requirePermission(actor, 'reports.export');
-    const report = await this.reports(actor);
+    const report = await this.reports(actor, range);
     const rows = [
       ['metric', 'value'],
+      ['from', range.from || 'start'],
+      ['to', range.to || 'now'],
       ...Object.entries(report)
         .filter(([, value]) => typeof value === 'number')
         .map(([metric, value]) => [metric, String(value)]),
@@ -2294,6 +2330,8 @@ export class AppService {
     ];
     await this.audits.recordNow(null, user, 'REPORT_EXPORTED', {
       report: 'summary',
+      ...(range.from ? { from: range.from } : {}),
+      ...(range.to ? { to: range.to } : {}),
     });
     return toCsv(rows);
   }
@@ -2370,6 +2408,21 @@ export class AppService {
     });
     return { day, csv: toCsv(rows) };
   }
+}
+
+/** The moment a Lusaka day (YYYY-MM-DD) starts, or undefined when none is given. */
+function lusakaDayStart(day: string | undefined, name: string) {
+  if (!day) return undefined;
+  const start = /^\d{4}-\d{2}-\d{2}$/.test(day)
+    ? new Date(`${day}T00:00:00.000Z`)
+    : undefined;
+  if (
+    !start ||
+    Number.isNaN(start.getTime()) ||
+    start.toISOString().slice(0, 10) !== day
+  )
+    throw new BadRequestException(`${name} must be a date (YYYY-MM-DD)`);
+  return new Date(start.getTime() - LUSAKA_OFFSET_MS);
 }
 
 /**

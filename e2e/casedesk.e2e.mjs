@@ -191,6 +191,33 @@ test('every screen loads for the administrator', async () => {
   expect(problems).toEqual([]);
 });
 
+test('reports can be limited to a range of days', async () => {
+  await admin.goto('/reports');
+  const created = admin.getByText('Tickets created').locator('../..');
+  await expect(created).toContainText(/[1-9]/);
+  await expect(admin.getByText(/of [0-9]+ within 5 min/)).toBeVisible();
+  await admin.getByRole('button', { name: 'Today' }).click();
+  await expect(created).toContainText(/[1-9]/);
+  await admin.screenshot({ path: join(here, '.output', 'reports.png'), fullPage: true });
+  await admin.getByLabel('From', { exact: true }).fill('2020-01-01');
+  await admin.getByLabel('To', { exact: true }).fill('2020-01-02');
+  await expect(created).toContainText('0 still open');
+  await expect(admin.getByText('No PIN resets to measure')).toBeVisible();
+  await admin.getByLabel('From', { exact: true }).fill('2020-01-03');
+  await expect(admin.getByText('The first date is after the last.')).toBeVisible();
+});
+
+test('an administrator sets how many tickets someone may hold', async () => {
+  await admin.goto('/staff');
+  const limit = admin.getByLabel(`Most open tickets for ${STAFF.name}`);
+  await limit.fill('3');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByRole('button', { name: 'Save', exact: true })).toBeHidden();
+  await admin.reload();
+  await expect(limit).toHaveValue('3');
+  await admin.screenshot({ path: join(here, '.output', 'staff.png'), fullPage: true });
+});
+
 test('an administrator resets a lost authenticator', async ({ browser }) => {
   await admin.goto('/staff');
   admin.on('dialog', (dialog) => void dialog.accept());

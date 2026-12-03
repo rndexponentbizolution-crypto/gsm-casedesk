@@ -36,7 +36,7 @@ All of these are required.
 | `ALERT_WEBHOOK_URL` and an outside check of `/health` set; a test alert seen | Technical lead | [ ] |
 | Rehearsal passed (below) | Supervisors | [ ] |
 | Staff accounts created, each person signed in with their authenticator | Administrator | [ ] |
-| Capacity agreed and set for each back-office person (the default is 20 open tickets, high for a 5-minute target; the API supports changing it but no screen does yet) | Technical lead | [ ] |
+| Capacity agreed and set for each back-office person under Staff & access (the default is 20 open tickets, high for a 5-minute target) | Administrator | [ ] |
 | Pilot field agents imported (CSV, preview first) and checked against their real WhatsApp numbers | Administrator | [ ] |
 | Staff and field agents briefed; field agents told where their messages and photos go | Pilot owner | [ ] |
 | Baseline recorded: how the current process performs on the measures below | Pilot owner | [ ] |
@@ -78,14 +78,14 @@ Any failure is fixed and that test repeated before the pilot.
 | Days 6-10 | Up to 50 |
 | Week 3 | Interviews, report, decision |
 
-**Every pilot day.** *Start:* `/health` says live, nothing outstanding in Operations, enough people Available. *During:* a supervisor watches alerts and Operations. *End:* export the daily log, reconcile it against the MTN system (every reset performed has a ticket and the reverse), note the Reports figures, 15-minute review. The daily log holds customer numbers and NRCs: keep it only where MTN approves.
+**Every pilot day.** *Start:* `/health` says live, nothing outstanding in Operations, enough people Available. *During:* a supervisor watches alerts and Operations. *End:* export the daily log, reconcile it against the MTN system (every reset performed has a ticket and the reverse), save the Reports summary for the day, 15-minute review. The daily log holds customer numbers and NRCs: keep it only where MTN approves.
 
 ## Measures
-Reports show totals since the start, not a date range, so write the figures down each evening; the difference is that day's result.
+Choose the dates in Reports (Lusaka days); the summary export covers the same dates.
 
 | Measure | Target *(proposed)* | Source |
 | --- | --- | --- |
-| PIN resets actioned within 5 minutes | 90% | Reports, with the checks below |
+| PIN resets actioned within 5 minutes | 90% | Reports |
 | Wrong customer reset, or reset without the required checks | 0 | Daily reconciliation, plus 10 cases a day reviewed by a supervisor |
 | Resets with no ticket, or tickets marked done with no reset | 0 | Daily reconciliation |
 | Staff messages that failed | Under 1% | Reports (bot messages are not counted: check Operations too) |
@@ -95,12 +95,12 @@ Reports show totals since the start, not a date range, so write the figures down
 | Audit trail intact | Every day | Alerts; `audit:verify` at the end |
 | Staff and field agents who prefer it to today's process | 75% | Short survey, day 5 and day 10 |
 
-**Read the 5-minute figure carefully:**
-- It only counts tickets someone has actioned. Add those still open past the deadline (`slaBreachedOpen` in the summary export; it includes late escalations, so take those out) to the total.
-- Closing, rejecting or escalating counts as actioned, and an escalation gets a new deadline. Report the share *successfully reset* separately, from the outcomes.
-- If staff send a second outcome on a ticket, the later time is used. For disputed cases use the ticket's audit history.
-- The clock starts when the field agent has sent the customer's details, but "average first response" and "average resolution" start at their first message, menu included.
+**What the 5-minute figure means:**
+- It runs from the customer's details arriving to the first time staff resolve, close or escalate the ticket. Later outcomes and an escalation's 24-hour deadline don't change it.
+- Tickets past 5 minutes that nobody has finished count as missed. Those still inside 5 minutes are left out.
+- Rejecting or escalating in time counts as on time, so also read the number *reset successfully*.
 - Waiting for documents does not stop the clock.
+- "Average first response" and "average resolution" start at the field agent's first message, menu included.
 
 ## Stop conditions
 The pilot owner or any supervisor may stop it. Stop at once for:

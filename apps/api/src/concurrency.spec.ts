@@ -271,7 +271,7 @@ describe('ticket lists and simultaneous edits', () => {
         outboundMessages: 1,
         casesByRegion: { Lusaka: 1, Copperbelt: 1 },
       });
-      const today = new Date().toISOString().slice(0, 10);
+      const today = new Date(Date.now() + 2 * 3600_000).toISOString().slice(0, 10);
       expect(report.inboundByDate).toEqual({ [today]: 6 });
       const owner = (await app.ticket(SUP, b))!.assignedUserId;
       const actor = owner === AGENT_1.id ? AGENT_1 : AGENT_2;

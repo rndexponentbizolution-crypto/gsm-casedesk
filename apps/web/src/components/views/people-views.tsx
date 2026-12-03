@@ -452,6 +452,28 @@ function AddStaff({ catalog, onClose, onCreated }: { catalog: PermissionCatalog;
   );
 }
 
+/** How many open tickets someone may hold before new ones go elsewhere. */
+function WorkloadLimit({ value, name, busy, onSave }: { value: number; name: string; busy: boolean; onSave: (value: number) => void }) {
+  const [draft, setDraft] = useState(String(value));
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    onSave(Number(draft));
+  };
+  return (
+    <form onSubmit={submit} className="flex items-center gap-2 text-sm text-slate-700">
+      <label className="flex items-center gap-2">
+        Most open tickets
+        <input type="number" required min={0} max={500} step={1} value={draft} onChange={(event) => setDraft(event.target.value)} aria-label={`Most open tickets for ${name}`} className={cn(inputClass, "w-20 py-1")} />
+      </label>
+      {draft !== String(value) && (
+        <Button type="submit" size="sm" disabled={busy}>
+          Save
+        </Button>
+      )}
+    </form>
+  );
+}
+
 function StaffCard({ member, catalog, isSelf, openTickets, onPassword }: { member: StaffMember; catalog: PermissionCatalog; isSelf: boolean; openTickets?: number; onPassword: (password: string) => void }) {
   const update = useUpdateStaff();
   const reset = useResetPassword();
@@ -522,11 +544,12 @@ function StaffCard({ member, catalog, isSelf, openTickets, onPassword }: { membe
       </div>
 
       {member.permissions.includes("tickets.reply") && member.active && (
-        <div className="mt-4 grid gap-4 sm:grid-cols-[auto_1fr] sm:items-center">
+        <div className="mt-4 grid gap-4 sm:grid-cols-[auto_auto_1fr] sm:items-center">
           <label className="flex items-center gap-2 text-sm text-slate-700">
             <input type="checkbox" checked={member.availability} onChange={(event) => update.mutate({ id: member.id, availability: event.target.checked })} />
             Receives new tickets
           </label>
+          <WorkloadLimit key={member.capacity} value={member.capacity} name={member.name} busy={update.isPending} onSave={(capacity) => update.mutate({ id: member.id, capacity })} />
           {openTickets !== undefined && <Meter value={openTickets} max={member.capacity || 1} label={`${member.name} workload`} />}
         </div>
       )}

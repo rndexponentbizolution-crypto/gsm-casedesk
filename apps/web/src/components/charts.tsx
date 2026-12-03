@@ -247,11 +247,11 @@ function niceStep(raw: number) {
   return [1, 2, 5, 10].map((m) => m * magnitude).find((candidate) => candidate >= raw) ?? magnitude * 10;
 }
 
-/** Fills the last `days` calendar days so gaps show as zero rather than disappearing. */
+/** The last `days` Lusaka days (UTC+2, as the API groups them) so gaps show as zero rather than disappearing. */
 export function lastNDays(days: number, nowMs: number) {
   return Array.from({ length: days }, (_, index) => {
-    const date = new Date(nowMs);
-    date.setDate(date.getDate() - (days - 1 - index));
+    const date = new Date(nowMs + 2 * 3600_000);
+    date.setUTCDate(date.getUTCDate() - (days - 1 - index));
     return date.toISOString().slice(0, 10);
   });
 }

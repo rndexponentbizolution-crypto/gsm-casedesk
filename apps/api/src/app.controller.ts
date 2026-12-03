@@ -224,8 +224,12 @@ export class AppController {
   }
 
   @Get('api/reports')
-  reports(@CurrentActor() actor: Actor) {
-    return this.app.reports(actor);
+  reports(
+    @CurrentActor() actor: Actor,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+  ) {
+    return this.app.reports(actor, { from, to });
   }
 
   @Get('api/reports.csv')
@@ -234,8 +238,12 @@ export class AppController {
     'Content-Disposition',
     'attachment; filename="gsm-casedesk-report.csv"',
   )
-  reportCsv(@CurrentActor() actor: Actor) {
-    return this.app.reportCsv(actor);
+  reportCsv(
+    @CurrentActor() actor: Actor,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+  ) {
+    return this.app.reportCsv(actor, { from, to });
   }
 
   /** SOP Step 6 daily log for one day (YYYY-MM-DD, Lusaka time; defaults to today). */

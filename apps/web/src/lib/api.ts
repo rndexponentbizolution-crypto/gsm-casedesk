@@ -159,8 +159,11 @@ export type Report = {
   escalations: number;
   unassignedCases: number;
   slaBreachedOpen?: number;
-  pinResetsHandled?: number;
-  pinResetsWithinSla?: number;
+  pinResetsWithinSla: number;
+  pinResetsMissedSla: number;
+  pinResetsMissedStillOpen: number;
+  pinResetsWithinSlaSuccessful: number;
+  pinResetsSuccessful: number;
   byQueryType?: Record<string, number>;
   outcomes?: Record<string, number>;
   assignmentDistribution: Array<{ name: string; tickets: number }>;
@@ -319,12 +322,19 @@ export function useDashboard() {
   });
 }
 
-export function useReports() {
+/** Lusaka days (YYYY-MM-DD), inclusive; empty means no limit. */
+export type ReportRange = { from: string; to: string };
+const rangeQuery = ({ from, to }: ReportRange) => {
+  const query = new URLSearchParams({ ...(from && { from }), ...(to && { to }) }).toString();
+  return query && `?${query}`;
+};
+
+export function useReports(range: ReportRange = { from: "", to: "" }) {
   const { identity, can } = useIdentity();
   return useQuery({
-    queryKey: ["reports", identity.id],
-    queryFn: () => apiFetch<Report>("/api/reports"),
-    enabled: can("reports.view"),
+    queryKey: ["reports", identity.id, range.from, range.to],
+    queryFn: () => apiFetch<Report>(`/api/reports${rangeQuery(range)}`),
+    enabled: can("reports.view") && !(range.from && range.to && range.from > range.to),
     refetchInterval: 60_000,
   });
 }
@@ -771,8 +781,9 @@ function saveCsv(csv: string, filename: string) {
   saveBlob(new Blob([csv], { type: "text/csv;charset=utf-8" }), filename);
 }
 
-export async function downloadReportCsv() {
-  saveCsv(await apiFetch<string>("/api/reports.csv"), `gsm-casedesk-report-${new Date().toISOString().slice(0, 10)}.csv`);
+export async function downloadReportCsv(range: ReportRange) {
+  const name = range.from || range.to ? `${range.from || "start"}-to-${range.to || "now"}` : new Date().toISOString().slice(0, 10);
+  saveCsv(await apiFetch<string>(`/api/reports.csv${rangeQuery(range)}`), `gsm-casedesk-report-${name}.csv`);
 }
 
 /** SOP Step 6 daily log for one day (YYYY-MM-DD). */
