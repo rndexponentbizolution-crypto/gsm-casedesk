@@ -1,0 +1,18 @@
+# Rehearsing on a workstation, with a made-up domain and Caddy's own certificates:
+#   docker compose -f compose.yml -f compose.rehearsal.yml up -d
+services:
+  caddy:
+    environment: { CADDY_TLS: tls internal }
+    ports: !override ["127.0.0.1:443:443"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/data/caddy/pki/authorities/local/root.crt"]
+      interval: 2s
+      retries: 30
+  keycloak:
+    ports: !override []
+  api:
+    user: root
+    environment: { NODE_EXTRA_CA_CERTS: /caddy/caddy/pki/authorities/local/root.crt }
+    volumes: ["caddy_data:/caddy:ro"]
+    depends_on:
+      caddy: { condition: service_healthy }

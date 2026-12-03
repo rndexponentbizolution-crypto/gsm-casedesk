@@ -5,14 +5,17 @@ import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AdminController } from './admin.controller';
 import { AdminService } from './admin.service';
 import { AppController } from './app.controller';
+import { EmailController, EmailService, Mailer } from './email';
 import { KeycloakAdmin } from './keycloak-admin';
 import { AppService } from './app.service';
 import { AuditService } from './audit.service';
 import { AuthGuard, TokenVerifier } from './auth';
 import { MessagingController } from './messaging.controller';
 import { MessagingService } from './messaging.service';
+import { MonitorController, MonitorService } from './monitor';
 import { PrismaService } from './prisma.service';
 import { RetentionService } from './retention';
+import { RoutingService } from './routing';
 import { ScannerService } from './scanner';
 import { StorageService } from './storage';
 import { TemplatesService } from './templates';
@@ -31,15 +34,19 @@ import { MetaClient } from './whatsapp';
       },
     ]),
   ],
-  controllers: [AppController, AdminController, MessagingController],
+  controllers: [AppController, AdminController, MessagingController, MonitorController, EmailController],
   providers: [
     AdminService,
     AppService,
+    EmailService,
     KeycloakAdmin,
+    Mailer,
     AuditService,
     MessagingService,
+    MonitorService,
     PrismaService,
     RetentionService,
+    RoutingService,
     ScannerService,
     StorageService,
     TemplatesService,

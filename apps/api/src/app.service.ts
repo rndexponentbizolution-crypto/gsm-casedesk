@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -20,6 +21,7 @@ import {
   MENUS,
 } from './bot';
 import { messagingMode } from './config';
+import { queueEscalationEmail } from './email';
 import {
   type Access,
   can,
@@ -40,11 +42,13 @@ import {
   RESPONSES,
   type ResponseEffect,
 } from './responses';
+import { RoutingService } from './routing';
 import { SERVABLE, ScannerService, type ScanStatus } from './scanner';
 import { StorageService } from './storage';
 import {
   type OutboundPayload,
   renderTemplate,
+  templateValues,
   type WhatsAppTemplate,
 } from './whatsapp';
 
@@ -74,6 +78,7 @@ const ticketInclude = {
     include: { contact: { include: { fieldAgent: true } } },
   },
   team: true,
+  emails: { orderBy: { createdAt: 'desc' }, take: 1 },
   assignments: {
     where: { active: true },
     include: { user: true },
@@ -121,6 +126,7 @@ export interface Ticket {
   status: TicketStatus;
   priority: number;
   assignedUserId: string | null;
+  assignee: string;
   team: string;
   region: string;
   queryType: string | null;
@@ -130,6 +136,12 @@ export interface Ticket {
   acknowledgedAt: string | null;
   outcome: string | null;
   details: CaseDetails;
+  /** The latest escalation email from CaseDesk, if it sends them. */
+  escalationEmail: {
+    status: string;
+    to: string;
+    sentAt: string | null;
+  } | null;
   botState: BotState;
   firstResponseAt: string | null;
   resolvedAt: string | null;
@@ -176,6 +188,39 @@ export interface Ticket {
   }>;
 }
 
+/** A ticket as lists show it: no conversation, activity or identity details. */
+export type TicketSummary = Omit<
+  Ticket,
+  'messages' | 'audit' | 'details' | 'escalationEmail'
+> & {
+  details: Pick<CaseDetails, 'msisdn'>;
+  lastMessage: {
+    direction: string;
+    sender: string | null;
+    body: string;
+    mediaType: string | null;
+  } | null;
+};
+
+const summaryInclude = {
+  conversation: {
+    include: { contact: { include: { fieldAgent: true } } },
+  },
+  team: true,
+  assignments: ticketInclude.assignments,
+} satisfies Prisma.TicketInclude;
+
+const CLOSED_PAGE = 50;
+
+/** What the user saw when they acted; anything left out is not checked. */
+export interface CaseExpectation {
+  queryType?: string | null;
+  details?: Record<string, unknown>;
+}
+
+const statusLabel = (status: string) =>
+  status.charAt(0) + status.slice(1).toLowerCase().replace(/_/g, ' ');
+
 export interface InboundInput {
   phone: string;
   text?: string;
@@ -215,6 +260,13 @@ export const SENDABLE_MEDIA: Record<string, 'image' | 'document' | 'audio' | 'vi
 };
 /** WhatsApp's documented upload limits are 5 MB for images, 16 MB for audio/video, 100 MB for documents; CaseDesk caps everything at 16 MB. */
 export const MAX_MEDIA_BYTES = 16 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+
+export interface UploadedMedia {
+  buffer: Buffer;
+  originalname: string;
+  mimetype: string;
+}
 
 /** Digits-only and "+digits" forms of a phone number, for matching stored numbers. */
 const phoneForms = (phone: string) => {
@@ -243,6 +295,7 @@ export class AppService {
     private readonly audits: AuditService,
     private readonly storage: StorageService,
     private readonly scanner: ScannerService,
+    private readonly routing: RoutingService,
   ) {}
 
   private get live() {
@@ -276,7 +329,9 @@ export class AppService {
 
   // ---------- mapping & access ----------
 
-  private toDto(record: TicketRecord): Ticket {
+  private baseDto(
+    record: Prisma.TicketGetPayload<{ include: typeof summaryInclude }>,
+  ) {
     const agent = record.conversation.contact.fieldAgent;
     const assignee = record.assignments[0]?.user ?? null;
     const queryType = isQueryType(record.queryType) ? record.queryType : null;
@@ -287,6 +342,7 @@ export class AppService {
       status: record.status,
       priority: record.priority,
       assignedUserId: assignee?.keycloakId ?? null,
+      assignee: assignee?.name ?? 'Unassigned',
       team: record.team?.name ?? DEFAULT_TEAM,
       region: agent.region ?? record.team?.region ?? '',
       queryType: record.queryType,
@@ -295,7 +351,6 @@ export class AppService {
       slaDueAt: record.slaDueAt?.toISOString() ?? null,
       acknowledgedAt: record.acknowledgedAt?.toISOString() ?? null,
       outcome: record.outcome,
-      details: asDetails(record.details),
       botState: record.conversation.botState as BotState,
       firstResponseAt: record.firstResponseAt?.toISOString() ?? null,
       resolvedAt: record.resolvedAt?.toISOString() ?? null,
@@ -310,6 +365,20 @@ export class AppService {
         storeName: agent.storeName,
         shopType: agent.shopType,
       },
+    };
+  }
+
+  private toDto(record: TicketRecord): Ticket {
+    return {
+      ...this.baseDto(record),
+      details: asDetails(record.details),
+      escalationEmail: record.emails[0]
+        ? {
+            status: record.emails[0].status,
+            to: record.emails[0].to,
+            sentAt: record.emails[0].sentAt?.toISOString() ?? null,
+          }
+        : null,
       messages: record.messages.map((message) => ({
         id: message.id,
         direction: message.direction,
@@ -411,6 +480,37 @@ export class AppService {
     return ticket;
   }
 
+  /**
+   * The ticket as it is now. Call after taking the audit lock: every write to a ticket
+   * takes that lock first, so nothing can change it before this transaction ends.
+   */
+  private async reload(tx: Tx, actor: Access, id: string) {
+    const record = await this.loadTicket(id, tx);
+    if (!record) throw new NotFoundException('Ticket not found');
+    const ticket = this.toDto(record);
+    if (!this.authorised(actor, ticket))
+      throw new ConflictException(
+        'This ticket has just been reassigned to someone else.',
+      );
+    return ticket;
+  }
+
+  /** Refuses to act on a status the user hasn't seen. */
+  private expectStatus(ticket: Ticket, expected?: string) {
+    if (expected && expected !== ticket.status)
+      throw new ConflictException(
+        `This ticket changed to "${statusLabel(ticket.status)}" while you were working on it. Check it, then try again.`,
+      );
+  }
+
+  /** Reopening is a decision, so a message never goes out on a closed ticket. */
+  private expectOpen(ticket: Ticket) {
+    if (CLOSED_STATES.includes(ticket.status))
+      throw new ConflictException(
+        'This ticket was closed while you were working on it. Reopen the case before replying.',
+      );
+  }
+
   /** Audits a refused attempt to reach a ticket the user may not see. */
   private async denied(user: string, ticketId: string) {
     await this.audits.recordNow(ticketId, user, 'ACCESS_DENIED', {
@@ -463,31 +563,6 @@ export class AppService {
 
   // ---------- routing ----------
 
-  private async assignLeastLoaded(tx: Tx, teamId: string) {
-    const eligible = await tx.user.findMany({
-      where: { role: 'BACK_OFFICE', active: true, availability: true, teamId },
-      orderBy: { keycloakId: 'asc' },
-    });
-    if (!eligible.length) return null;
-    const loads = await Promise.all(
-      eligible.map(async (user) => ({
-        user,
-        load: await tx.ticketAssignment.count({
-          where: {
-            userId: user.id,
-            active: true,
-            ticket: { status: { notIn: CLOSED_STATES } },
-          },
-        }),
-      })),
-    );
-    loads.sort(
-      (a, b) =>
-        a.load - b.load || a.user.keycloakId.localeCompare(b.user.keycloakId),
-    );
-    return loads[0].user;
-  }
-
   private async nextReference(tx: Tx) {
     const latest = await tx.ticket.findFirst({
       orderBy: { reference: 'desc' },
@@ -501,9 +576,54 @@ export class AppService {
 
   // ---------- queries ----------
 
+  /** visibilityWhere() for raw queries over "Ticket" t. */
+  private visibilitySql(actor: Access) {
+    return can(actor, 'tickets.view_all')
+      ? Prisma.sql`TRUE`
+      : Prisma.sql`EXISTS (
+          SELECT 1 FROM "TicketAssignment" a JOIN "User" u ON u.id = a."userId"
+          WHERE a."ticketId" = t.id AND a.active AND u."keycloakId" = ${actor.id})`;
+  }
+
   async dashboard(actor: Access) {
-    const [visible, staff, stuckInbound] = await Promise.all([
-      this.visible(actor),
+    const where = this.visibilityWhere(actor);
+    const open = { status: { notIn: CLOSED_STATES } };
+    const [
+      statuses,
+      withBot,
+      slaBreached,
+      failedOutbound,
+      [first],
+      active,
+      staff,
+      stuckInbound,
+    ] = await Promise.all([
+      this.prisma.ticket.groupBy({ by: ['status'], where, _count: true }),
+      this.prisma.ticket.count({
+        where: {
+          AND: [
+            where,
+            open,
+            { conversation: { botState: { in: [...BOT_HANDLED] } } },
+          ],
+        },
+      }),
+      this.prisma.ticket.count({
+        where: { AND: [where, open, { slaDueAt: { lt: new Date() } }] },
+      }),
+      this.prisma.message.count({
+        where: { state: { in: ['FAILED', 'AMBIGUOUS'] }, ticket: where },
+      }),
+      this.prisma.$queryRaw<Array<{ count: number; ms: number | null }>>`
+        SELECT count(*)::int AS count,
+               (avg(extract(epoch FROM t."firstResponseAt" - t."createdAt")) * 1000)::float8 AS ms
+        FROM "Ticket" t
+        WHERE t."firstResponseAt" IS NOT NULL AND ${this.visibilitySql(actor)}`,
+      this.prisma.ticketAssignment.groupBy({
+        by: ['userId'],
+        where: { active: true, ticket: { AND: [where, open] } },
+        _count: true,
+      }),
       this.backOfficeUsers(),
       // Webhook events are not tied to a ticket yet, so only operations staff see them.
       can(actor, 'operations.manage')
@@ -520,86 +640,212 @@ export class AppService {
           })
         : Promise.resolve(0),
     ]);
-    const now = Date.now();
-    const counts = (status: TicketStatus) =>
-      visible.filter((ticket) => ticket.status === status).length;
-    const isOpen = (ticket: Ticket) => !CLOSED_STATES.includes(ticket.status);
+    const byStatus = Object.fromEntries(
+      statuses.map((row) => [row.status, row._count]),
+    ) as Partial<Record<TicketStatus, number>>;
+    const total = statuses.reduce((sum, row) => sum + row._count, 0);
+    const count = (status: TicketStatus) => byStatus[status] ?? 0;
+    const held = new Map(active.map((row) => [row.userId, row._count]));
     return {
-      total: visible.length,
-      new: counts('NEW'),
-      open: visible.filter(isOpen).length,
-      unassigned: counts('UNASSIGNED'),
-      assigned: counts('ASSIGNED'),
-      escalated: counts('ESCALATED'),
-      resolved: counts('RESOLVED'),
-      withBot: visible.filter(
-        (ticket) => isOpen(ticket) && BOT_HANDLED.includes(ticket.botState),
-      ).length,
-      slaBreached: visible.filter(
-        (ticket) =>
-          isOpen(ticket) &&
-          ticket.slaDueAt &&
-          new Date(ticket.slaDueAt).getTime() < now,
-      ).length,
-      failedOutbound: visible
-        .flatMap((ticket) => ticket.messages)
-        .filter((message) => ['FAILED', 'AMBIGUOUS'].includes(message.state))
-        .length,
+      total,
+      new: count('NEW'),
+      open: CLOSED_STATES.reduce((sum, status) => sum - count(status), total),
+      unassigned: count('UNASSIGNED'),
+      assigned: count('ASSIGNED'),
+      escalated: count('ESCALATED'),
+      resolved: count('RESOLVED'),
+      byStatus,
+      withBot,
+      slaBreached,
+      averageFirstResponseMs: first.ms,
+      respondedTickets: first.count,
+      failedOutbound,
       stuckInbound,
       workload: staff.map((item) => ({
         id: item.keycloakId,
         name: item.name,
         available: item.availability,
         capacity: item.capacity,
-        activeTickets: visible.filter(
-          (ticket) =>
-            ticket.assignedUserId === item.keycloakId && isOpen(ticket),
-        ).length,
+        activeTickets: held.get(item.id) ?? 0,
       })),
     };
   }
 
-  async tickets(actor: Access, status?: string) {
-    if (status && !(status in TRANSITIONS))
-      throw new BadRequestException(`Unknown status: ${status}`);
-    const [visible, staff] = await Promise.all([
-      this.visible(actor, status ? { status: status as TicketStatus } : {}),
-      this.prisma.user.findMany({ select: { keycloakId: true, name: true } }),
-    ]);
-    const names = new Map(staff.map((item) => [item.keycloakId, item.name]));
-    return visible.map((ticket) => ({
-      ...ticket,
-      assignee:
-        (ticket.assignedUserId && names.get(ticket.assignedUserId)) ||
-        'Unassigned',
-    }));
+  private async summaries(
+    args: Pick<Prisma.TicketFindManyArgs, 'where' | 'orderBy' | 'take'>,
+  ): Promise<TicketSummary[]> {
+    const records = await this.prisma.ticket.findMany({
+      ...args,
+      include: summaryInclude,
+    });
+    const ids = records.map((record) => record.id);
+    // One row per ticket from the index; a nested "take: 1" would load every message.
+    const last = ids.length
+      ? await this.prisma.$queryRaw<
+          Array<{
+            ticketId: string;
+            direction: string;
+            sender: string | null;
+            body: string | null;
+            mediaType: string | null;
+          }>
+        >`
+          SELECT t.id AS "ticketId", m.direction::text, m.sender,
+                 left(m.body, 200) AS body, m."mediaType"
+          FROM unnest(${ids}::text[]) AS t(id)
+          CROSS JOIN LATERAL (
+            SELECT * FROM "Message" WHERE "ticketId" = t.id
+            ORDER BY "createdAt" DESC LIMIT 1
+          ) m`
+      : [];
+    const byTicket = new Map(
+      last.map(({ ticketId, ...message }) => [
+        ticketId,
+        { ...message, body: message.body ?? '' },
+      ]),
+    );
+    return records.map((record) => {
+      const { msisdn } = asDetails(record.details);
+      return {
+        ...this.baseDto(record),
+        details: msisdn ? { msisdn } : {},
+        lastMessage: byTicket.get(record.id) ?? null,
+      };
+    });
   }
 
-  async ticket(actor: Access, id: string): Promise<Ticket | null> {
+  /** Every open ticket the user may see. Closed ones are paged: closedTickets(). */
+  tickets(actor: Access) {
+    return this.summaries({
+      where: {
+        AND: [
+          this.visibilityWhere(actor),
+          { status: { notIn: CLOSED_STATES } },
+        ],
+      },
+      orderBy: { lastMessageAt: 'desc' },
+    });
+  }
+
+  /** Closed tickets, newest activity first, searched and paged here. */
+  async closedTickets(
+    actor: Access,
+    filter: { q?: string; type?: string; mine?: boolean; cursor?: string },
+  ) {
+    const q = typeof filter.q === 'string' ? filter.q.trim().slice(0, 100) : '';
+    // Prisma passes % and _ through as wildcards.
+    const literal = q.replace(/[\\%_]/g, '\\$&');
+    const like = { contains: literal, mode: 'insensitive' as const };
+    const agent = (where: Prisma.FieldAgentWhereInput) => ({
+      conversation: { contact: { fieldAgent: where } },
+    });
+    const where: Prisma.TicketWhereInput = {
+      AND: [
+        this.visibilityWhere(actor),
+        { status: { in: CLOSED_STATES } },
+        filter.mine
+          ? {
+              assignments: {
+                some: { active: true, user: { keycloakId: actor.id } },
+              },
+            }
+          : {},
+        filter.type ? { queryType: String(filter.type) } : {},
+        q
+          ? {
+              OR: [
+                { reference: like },
+                { subject: like },
+                agent({ name: like }),
+                agent({ phone: like }),
+                agent({ storeName: like }),
+                agent({ region: like }),
+                { details: { path: ['msisdn'], string_contains: literal } },
+                {
+                  queryType: {
+                    in: Object.values(QUERY_TYPES)
+                      .filter((type) =>
+                        type.label.toLowerCase().includes(q.toLowerCase()),
+                      )
+                      .map((type) => type.key),
+                  },
+                },
+              ],
+            }
+          : {},
+      ],
+    };
+    let after: Prisma.TicketWhereInput = {};
+    if (filter.cursor) {
+      const [at, id] = String(filter.cursor).split('_');
+      const lastMessageAt = new Date(at);
+      if (!id || Number.isNaN(lastMessageAt.getTime()))
+        throw new BadRequestException('Unknown page');
+      after = {
+        OR: [
+          { lastMessageAt: { lt: lastMessageAt } },
+          { lastMessageAt, id: { lt: id } },
+        ],
+      };
+    }
+    const [total, rows] = await Promise.all([
+      this.prisma.ticket.count({ where }),
+      this.summaries({
+        where: { AND: [where, after] },
+        orderBy: [{ lastMessageAt: 'desc' }, { id: 'desc' }],
+        take: CLOSED_PAGE + 1,
+      }),
+    ]);
+    const items = rows.slice(0, CLOSED_PAGE);
+    const end = items.at(-1);
+    return {
+      items,
+      total,
+      nextCursor:
+        end && rows.length > CLOSED_PAGE
+          ? `${end.lastMessageAt}_${end.id}`
+          : null,
+    };
+  }
+
+  /** Tickets per field agent, of those the user may see. */
+  fieldAgentActivity(actor: Access) {
+    return this.prisma.$queryRaw<
+      Array<{ agentId: string; total: number; open: number; last: Date }>
+    >`
+      SELECT w."fieldAgentId" AS "agentId", count(*)::int AS total,
+             (count(*) FILTER (WHERE t.status NOT IN ('RESOLVED', 'CLOSED')))::int AS open,
+             max(t."lastMessageAt") AS last
+      FROM "Ticket" t
+      JOIN "Conversation" c ON c.id = t."conversationId"
+      JOIN "WhatsAppContact" w ON w.id = c."contactId"
+      WHERE ${this.visibilitySql(actor)}
+      GROUP BY 1`;
+  }
+
+  async ticket(actor: Access, id: string) {
     const user = actor.id;
     const record = await this.loadTicket(id);
     if (!record) return null;
     const ticket = this.toDto(record);
-    if (this.authorised(actor, ticket)) return ticket;
+    if (this.authorised(actor, ticket)) {
+      const [total, open] = await Promise.all(
+        [{}, { status: { notIn: CLOSED_STATES } }].map((extra) =>
+          this.prisma.ticket.count({
+            where: {
+              AND: [
+                this.visibilityWhere(actor),
+                { conversationId: record.conversationId },
+                extra,
+              ],
+            },
+          }),
+        ),
+      );
+      return { ...ticket, agentTickets: { total, open } };
+    }
     await this.denied(user, id);
     return null;
-  }
-
-  async fieldAgents() {
-    const agents = await this.prisma.fieldAgent.findMany({
-      where: { active: true },
-      orderBy: { employeeId: 'asc' },
-    });
-    return agents.map((agent) => ({
-      id: agent.id,
-      name: agent.name,
-      phone: agent.phone,
-      region: agent.region,
-      employeeId: agent.employeeId,
-      storeName: agent.storeName,
-      shopType: agent.shopType,
-      active: agent.active,
-    }));
   }
 
   // ---------- outbound ----------
@@ -667,10 +913,16 @@ export class AppService {
             name: wa.template.name,
             language: wa.template.language,
             named: wa.template.named,
-            params: wa.template.params.map((key, index) => ({
-              key,
-              value: wa.values[index],
-            })),
+            ...templateValues(wa.template, wa.values),
+            headerFile:
+              file && wa.template.headerMedia
+                ? {
+                    mediaType: wa.template.headerMedia,
+                    storageKey: file.storageKey!,
+                    mimeType: file.mimeType,
+                    filename: file.name,
+                  }
+                : undefined,
           }
         : file
           ? {
@@ -780,7 +1032,7 @@ export class AppService {
       update: {},
       create: { name: DEFAULT_TEAM, region: 'Zambia' },
     });
-    const assignee = await this.assignLeastLoaded(tx, team.id);
+    const assignee = await this.routing.pick(tx, team.id);
     const status: TicketStatus = assignee ? 'ASSIGNED' : 'UNASSIGNED';
     const ack = RESPONSE_BY_ID.get('ack-pin-reset')!;
     const details = asDetails(ticket.details);
@@ -1290,12 +1542,17 @@ export class AppService {
       user,
       outcome,
     );
-    if (effect.kind === 'escalate')
+    if (effect.kind === 'escalate') {
       await this.audits.record(tx, ticket.id, user, 'TICKET_ESCALATED', {
         subject: effect.subject,
         email: GSM_BACKOFFICE_EMAIL,
       });
-    else if (status !== ticket.status)
+      await queueEscalationEmail(tx, ticket, {
+        subject: effect.subject,
+        attachments: effect.attachments,
+        dueAt: new Date(now.getTime() + effect.slaHours * 3600_000),
+      });
+    } else if (status !== ticket.status)
       await this.audits.record(
         tx,
         ticket.id,
@@ -1333,6 +1590,7 @@ export class AppService {
     id: string,
     text?: string,
     templateId?: string,
+    expectedStatus?: string,
   ) {
     const user = actor.id;
     requirePermission(actor, 'tickets.reply');
@@ -1347,6 +1605,11 @@ export class AppService {
 
     await this.prisma.$transaction(async (tx) => {
       await this.audits.lock(tx);
+      const ticket = await this.reload(tx, actor, id);
+      this.expectOpen(ticket);
+      // A response that moves the case must act on the status its sender saw.
+      if (template && !['info', 'acknowledge'].includes(template.effect.kind))
+        this.expectStatus(ticket, expectedStatus);
       const now = new Date();
       const { conversationId } = await tx.ticket.findUniqueOrThrow({
         where: { id },
@@ -1409,14 +1672,31 @@ export class AppService {
     id: string,
     template: WhatsAppTemplate,
     values: string[],
+    upload?: UploadedMedia,
   ) {
     const user = actor.id;
     requirePermission(actor, 'tickets.reply');
     const ticket = await this.loadAuthorised(actor, id);
     if (CLOSED_STATES.includes(ticket.status))
       throw new BadRequestException('Reopen the case before replying');
+    const wanted = template.headerMedia;
+    if (wanted) {
+      if (!upload?.buffer?.length)
+        throw new BadRequestException(
+          `"${template.name}" needs a file (${wanted}) for its header`,
+        );
+      if (SENDABLE_MEDIA[upload.mimetype] !== wanted)
+        throw new BadRequestException(
+          `"${template.name}" needs a file of type ${wanted}, not ${upload.mimetype || 'unknown'}`,
+        );
+    }
+    const file = wanted
+      ? { ...(await this.acceptFile(id, user, upload!)), mediaType: wanted }
+      : undefined;
     await this.prisma.$transaction(async (tx) => {
       await this.audits.lock(tx);
+      const ticket = await this.reload(tx, actor, id);
+      this.expectOpen(ticket);
       const now = new Date();
       const { conversationId } = await tx.ticket.findUniqueOrThrow({
         where: { id },
@@ -1429,6 +1709,7 @@ export class AppService {
         sender: user,
         createdAt: now,
         whatsappTemplate: { template, values },
+        file,
       });
       const status: TicketStatus =
         ticket.status === 'ASSIGNED' ? 'IN_PROGRESS' : ticket.status;
@@ -1463,30 +1744,19 @@ export class AppService {
         { provider: this.live ? 'meta' : 'simulation', messageId: message.id },
       );
       await this.closeConversationIfDone(tx, conversationId, status);
-    }, TX_OPTIONS);
+    }, TX_OPTIONS).catch((error) => this.discard(error, file));
     return this.toDto((await this.loadTicket(id))!);
   }
 
-  /** Staff send a file (with an optional caption) to the field agent. */
-  async sendMedia(actor: Access,
-    id: string,
-    file: { buffer: Buffer; originalname: string; mimetype: string } | undefined,
-    caption?: string,
-  ) {
-    const user = actor.id;
-    requirePermission(actor, 'tickets.reply');
-    const ticket = await this.loadAuthorised(actor, id);
-    if (!file?.buffer?.length) throw new BadRequestException('A file is required');
-    if (CLOSED_STATES.includes(ticket.status))
-      throw new BadRequestException('Reopen the case before replying');
-    await this.requireServiceWindow(id, ticket.agent.name);
-    const mediaType = SENDABLE_MEDIA[file.mimetype];
-    if (!mediaType)
-      throw new BadRequestException(
-        `Files of type ${file.mimetype || 'unknown'} can't be sent on WhatsApp`,
-      );
+  /** Stores and scans a file staff are sending; refuses what must not go out. */
+  private async acceptFile(id: string, user: string, file: UploadedMedia) {
     if (file.buffer.length > MAX_MEDIA_BYTES)
       throw new BadRequestException('Files must be 16 MB or smaller');
+    if (
+      SENDABLE_MEDIA[file.mimetype] === 'image' &&
+      file.buffer.length > MAX_IMAGE_BYTES
+    )
+      throw new BadRequestException('Images must be 5 MB or smaller');
     const stored = await this.storeFile(
       file.buffer,
       file.originalname,
@@ -1505,9 +1775,43 @@ export class AppService {
       throw new BadRequestException(
         'The file could not be virus-scanned; try again shortly',
       );
+    return stored;
+  }
+
+  /** Nothing refers to a file whose message was refused, so don't keep it. */
+  private async discard(
+    error: unknown,
+    file?: { storageKey: string | null },
+  ): Promise<never> {
+    if (error instanceof ConflictException && file?.storageKey)
+      await this.storage.delete(file.storageKey).catch(() => undefined);
+    throw error;
+  }
+
+  /** Staff send a file (with an optional caption) to the field agent. */
+  async sendMedia(actor: Access,
+    id: string,
+    file: UploadedMedia | undefined,
+    caption?: string,
+  ) {
+    const user = actor.id;
+    requirePermission(actor, 'tickets.reply');
+    const ticket = await this.loadAuthorised(actor, id);
+    if (!file?.buffer?.length) throw new BadRequestException('A file is required');
+    if (CLOSED_STATES.includes(ticket.status))
+      throw new BadRequestException('Reopen the case before replying');
+    await this.requireServiceWindow(id, ticket.agent.name);
+    const mediaType = SENDABLE_MEDIA[file.mimetype];
+    if (!mediaType)
+      throw new BadRequestException(
+        `Files of type ${file.mimetype || 'unknown'} can't be sent on WhatsApp`,
+      );
+    const stored = await this.acceptFile(id, user, file);
     const text = caption?.trim().slice(0, 1024) ?? '';
     await this.prisma.$transaction(async (tx) => {
       await this.audits.lock(tx);
+      const ticket = await this.reload(tx, actor, id);
+      this.expectOpen(ticket);
       const now = new Date();
       const { conversationId } = await tx.ticket.findUniqueOrThrow({
         where: { id },
@@ -1547,7 +1851,7 @@ export class AppService {
         },
       );
       await this.closeConversationIfDone(tx, conversationId, status);
-    }, TX_OPTIONS);
+    }, TX_OPTIONS).catch((error) => this.discard(error, stored));
     return this.toDto((await this.loadTicket(id))!);
   }
 
@@ -1576,11 +1880,16 @@ export class AppService {
     return { body, name: file.name, mimeType: file.mimeType };
   }
 
-  async reassign(actor: Access, id: string, userId: string) {
+  async reassign(
+    actor: Access,
+    id: string,
+    userId: string,
+    expectedUserId?: string | null,
+  ) {
     const user = actor.id;
     requirePermission(actor, 'tickets.reassign');
-    const ticket = await this.prisma.ticket.findUnique({ where: { id } });
-    if (!ticket) throw new NotFoundException('Ticket not found');
+    if (!(await this.prisma.ticket.count({ where: { id } })))
+      throw new NotFoundException('Ticket not found');
     const target = await this.prisma.user.findFirst({
       where: { keycloakId: userId, active: true },
     });
@@ -1599,10 +1908,18 @@ export class AppService {
       throw new BadRequestException('Reassignment target is unavailable');
     await this.prisma.$transaction(async (tx) => {
       await this.audits.lock(tx);
+      const ticket = await tx.ticket.findUniqueOrThrow({ where: { id } });
       const previous = await tx.ticketAssignment.findFirst({
         where: { ticketId: id, active: true },
         include: { user: true },
       });
+      if (
+        expectedUserId !== undefined &&
+        expectedUserId !== (previous?.user.keycloakId ?? null)
+      )
+        throw new ConflictException(
+          `This ticket was just assigned to ${previous?.user.name ?? 'nobody'}. Check it, then try again.`,
+        );
       await tx.ticketAssignment.updateMany({
         where: { ticketId: id, active: true },
         data: { active: false },
@@ -1629,20 +1946,26 @@ export class AppService {
     return this.toDto((await this.loadTicket(id))!);
   }
 
-  async changeStatus(actor: Access, id: string, status: string) {
+  async changeStatus(
+    actor: Access,
+    id: string,
+    status: string,
+    expectedStatus?: string,
+  ) {
     const user = actor.id;
     requirePermission(actor, 'tickets.reply');
-    const ticket = await this.loadAuthorised(actor, id);
+    await this.loadAuthorised(actor, id);
     if (!(status in TRANSITIONS))
       throw new BadRequestException(`Unknown status: ${status}`);
     const to = status as TicketStatus;
-    if (!TRANSITIONS[ticket.status].includes(to)) {
-      throw new BadRequestException(
-        `Invalid status transition: ${ticket.status} to ${to}`,
-      );
-    }
     await this.prisma.$transaction(async (tx) => {
       await this.audits.lock(tx);
+      const ticket = await this.reload(tx, actor, id);
+      this.expectStatus(ticket, expectedStatus);
+      if (!TRANSITIONS[ticket.status].includes(to))
+        throw new BadRequestException(
+          `Invalid status transition: ${ticket.status} to ${to}`,
+        );
       const now = new Date();
       const reopening =
         CLOSED_STATES.includes(ticket.status) && !CLOSED_STATES.includes(to);
@@ -1669,14 +1992,58 @@ export class AppService {
     return this.toDto((await this.loadTicket(id))!);
   }
 
+  /**
+   * Refuses to overwrite a value the user hasn't seen. Two people filling in different
+   * fields never conflict, nor do two people entering the same thing.
+   */
+  private expectCase(
+    ticket: Ticket,
+    changes: CaseDetails,
+    queryType: string | undefined,
+    expected: CaseExpectation = {},
+  ) {
+    const same = (a: unknown, b: unknown) => (a ?? '') === (b ?? '');
+    const check = (label: string, seen: unknown, now: unknown, next: unknown) => {
+      if (same(now, seen) || same(now, next)) return;
+      const shown = typeof now === 'string' || typeof now === 'number' ? now : '';
+      throw new ConflictException(
+        shown === ''
+          ? `${label} was just cleared by someone else. Your change was not saved.`
+          : `${label} was just changed to "${shown}" by someone else. Your change was not saved.`,
+      );
+    };
+    if (queryType !== undefined && expected.queryType !== undefined)
+      check('Query type', expected.queryType, ticket.queryType, queryType);
+    const labels = {
+      msisdn: 'Customer MSISDN',
+      nrcNumber: 'NRC number',
+      region: 'Region',
+      locationName: 'Store',
+      shopType: 'Shop type',
+      balanceZmw: 'Balance',
+    } as const;
+    for (const key of Object.keys(labels) as Array<keyof typeof labels>)
+      if (key in changes && expected.details && key in expected.details)
+        check(
+          labels[key],
+          expected.details[key],
+          ticket.details[key],
+          changes[key],
+        );
+  }
+
   /** Update casework: query type, log fields, validation/verification checklists. */
   async updateCase(actor: Access,
     id: string,
-    patch: { queryType?: string; details?: Record<string, unknown> },
+    patch: {
+      queryType?: string;
+      details?: Record<string, unknown>;
+      expected?: CaseExpectation;
+    },
   ) {
     const user = actor.id;
     requirePermission(actor, 'tickets.reply');
-    const ticket = await this.loadAuthorised(actor, id);
+    await this.loadAuthorised(actor, id);
     if (patch.queryType !== undefined && !isQueryType(patch.queryType))
       throw new BadRequestException(`Unknown query type: ${patch.queryType}`);
     const textFields = [
@@ -1695,10 +2062,11 @@ export class AppService {
       throw new BadRequestException(
         `Unknown case fields: ${unknown.join(', ')}`,
       );
-    const details: CaseDetails = { ...ticket.details };
+    // Only what this user changed; merged into the ticket as it is at the time.
+    const changes: CaseDetails = {};
     for (const key of textFields) {
       if (key in incoming)
-        details[key] = String(incoming[key] ?? '')
+        changes[key] = String(incoming[key] ?? '')
           .trim()
           .slice(0, 120);
     }
@@ -1707,7 +2075,7 @@ export class AppService {
       const value = raw === null || raw === '' ? null : Number(raw);
       if (value !== null && !Number.isFinite(value))
         throw new BadRequestException('Balance must be a number');
-      details.balanceZmw = value;
+      changes.balanceZmw = value;
     }
     for (const key of ['validation', 'verification'] as const) {
       const value = incoming[key];
@@ -1720,11 +2088,17 @@ export class AppService {
           Boolean(checked),
         ]),
       );
-      details[key] = { ...(details[key] ?? {}), ...flags };
+      changes[key] = flags;
     }
     const queryType = patch.queryType as QueryTypeKey | undefined;
     await this.prisma.$transaction(async (tx) => {
       await this.audits.lock(tx);
+      const ticket = await this.reload(tx, actor, id);
+      this.expectCase(ticket, changes, queryType, patch.expected);
+      const details: CaseDetails = { ...ticket.details, ...changes };
+      for (const key of ['validation', 'verification'] as const)
+        if (changes[key])
+          details[key] = { ...ticket.details[key], ...changes[key] };
       await tx.ticket.update({
         where: { id },
         data: {
@@ -1746,20 +2120,92 @@ export class AppService {
 
   // ---------- reporting ----------
 
-  async reports(actor: Access) {
+  /**
+   * Desk figures for Lusaka days `from` to `to`, inclusive (either may be left out):
+   * tickets created, and messages sent or received, in that time.
+   */
+  async reports(actor: Access, range: { from?: string; to?: string } = {}) {
     requirePermission(actor, 'reports.view');
-    const [visible, staff] = await Promise.all([
-      this.visible(actor),
+    const from = lusakaDayStart(range.from, 'from');
+    const lastDay = lusakaDayStart(range.to, 'to');
+    const until = lastDay && new Date(lastDay.getTime() + 24 * 3600_000);
+    if (from && until && from >= until)
+      throw new BadRequestException('from must not be after to');
+    // Timestamps are stored as UTC without a zone.
+    const utc = (date: Date) => date.toISOString().slice(0, -1);
+    const during = (column: Prisma.Sql) => Prisma.sql`
+      ${from ? Prisma.sql`AND ${column} >= ${utc(from)}::timestamp` : Prisma.empty}
+      ${until ? Prisma.sql`AND ${column} < ${utc(until)}::timestamp` : Prisma.empty}`;
+    const [records, staff, messages] = await Promise.all([
+      // One joined query: Prisma's per-relation lookups fail beyond 32,767 tickets.
+      this.prisma.$queryRaw<
+        Array<{
+          status: TicketStatus;
+          queryType: string | null;
+          outcome: string | null;
+          routedAt: Date | null;
+          finishedAt: Date | null;
+          slaDueAt: Date | null;
+          firstResponseAt: Date | null;
+          resolvedAt: Date | null;
+          createdAt: Date;
+          region: string;
+          assignedUserId: string | null;
+        }>
+      >`
+        SELECT t.status::text, t."queryType", t.outcome,
+               routed.at AS "routedAt", finished.at AS "finishedAt", t."slaDueAt",
+               t."firstResponseAt", t."resolvedAt", t."createdAt",
+               coalesce(f.region, team.region, '') AS region,
+               holder."keycloakId" AS "assignedUserId"
+        FROM "Ticket" t
+        JOIN "Conversation" c ON c.id = t."conversationId"
+        JOIN "WhatsAppContact" w ON w.id = c."contactId"
+        JOIN "FieldAgent" f ON f.id = w."fieldAgentId"
+        LEFT JOIN "Team" team ON team.id = t."teamId"
+        LEFT JOIN LATERAL (
+          SELECT u."keycloakId" FROM "TicketAssignment" a
+          JOIN "User" u ON u.id = a."userId"
+          WHERE a."ticketId" = t.id AND a.active
+          ORDER BY a."createdAt" DESC LIMIT 1
+        ) holder ON TRUE
+        LEFT JOIN (
+          SELECT "ticketId", min("createdAt") AS at FROM "AuditEvent"
+          WHERE "eventType" = 'PIN_RESET_ROUTED' GROUP BY 1
+        ) routed ON routed."ticketId" = t.id
+        LEFT JOIN (
+          SELECT "ticketId", min("createdAt") AS at FROM "TicketStatusHistory"
+          WHERE "toStatus" IN ('RESOLVED', 'CLOSED', 'ESCALATED') GROUP BY 1
+        ) finished ON finished."ticketId" = t.id
+        WHERE ${this.visibilitySql(actor)} ${during(Prisma.sql`t."createdAt"`)}`,
       this.backOfficeUsers(),
+      // Staff messages only: the bot's are not counted. Days are Lusaka's.
+      this.prisma.$queryRaw<
+        Array<{ direction: string; day: string; count: number; failed: number }>
+      >`
+        SELECT m.direction::text, to_char(m."createdAt" + interval '2 hours', 'YYYY-MM-DD') AS day,
+               count(*)::int AS count,
+               (count(*) FILTER (WHERE m.state = 'FAILED'))::int AS failed
+        FROM "Message" m JOIN "Ticket" t ON t.id = m."ticketId"
+        WHERE (m.direction = 'INBOUND'
+               OR (m.direction = 'OUTBOUND' AND m.sender IS DISTINCT FROM 'bot'))
+          AND ${this.visibilitySql(actor)} ${during(Prisma.sql`m."createdAt"`)}
+        GROUP BY 1, 2 ORDER BY 2`,
     ]);
+    const visible = records.map((record) => ({
+      ...record,
+      queryTypeLabel: isQueryType(record.queryType)
+        ? QUERY_TYPES[record.queryType].label
+        : null,
+      slaDueAt: record.slaDueAt?.toISOString(),
+      firstResponseAt: record.firstResponseAt?.toISOString(),
+      resolvedAt: record.resolvedAt?.toISOString(),
+      createdAt: record.createdAt.toISOString(),
+    }));
     const now = Date.now();
-    const allMessages = visible.flatMap((ticket) => ticket.messages);
-    const inbound = allMessages.filter(
-      (message) => message.direction === 'INBOUND',
-    );
-    const outbound = allMessages.filter(
-      (message) => message.direction === 'OUTBOUND' && message.sender !== 'bot',
-    );
+    const inbound = messages.filter((row) => row.direction === 'INBOUND');
+    const outbound = messages.filter((row) => row.direction === 'OUTBOUND');
+    const sum = (values: number[]) => values.reduce((a, b) => a + b, 0);
     const minutesBetween = (from: string, to: string) =>
       (new Date(to).getTime() - new Date(from).getTime()) / 60000;
     const responseSamples = visible
@@ -1778,29 +2224,30 @@ export class AppService {
               10,
           ) / 10
         : 0;
-    const byDate = (messages: Ticket['messages']) =>
-      messages.reduce<Record<string, number>>((result, message) => {
-        const date = message.createdAt.slice(0, 10);
-        result[date] = (result[date] ?? 0) + 1;
-        return result;
-      }, {});
+    const byDate = (rows: typeof messages) =>
+      Object.fromEntries(rows.map((row) => [row.day, row.count]));
     const tally = (values: string[]) =>
       values.reduce<Record<string, number>>((result, value) => {
         result[value] = (result[value] ?? 0) + 1;
         return result;
       }, {});
-    const pinResets = visible.filter(
-      (ticket) => ticket.queryType === 'PIN_RESET',
-    );
-    const pinResetHandled = pinResets.filter(
-      (ticket) => ticket.details.executedAt,
-    );
-    const withinSla = pinResetHandled.filter(
-      (ticket) =>
-        ticket.slaDueAt &&
-        new Date(ticket.details.executedAt!).getTime() <=
-          new Date(ticket.slaDueAt).getTime(),
-    );
+    // Judged on the original 5 minutes: from the customer's details arriving to the
+    // first time staff resolved, closed or escalated it, however. Later outcomes and an
+    // escalation's own deadline don't count, and neither does reclassifying it.
+    const pinResets = visible
+      .filter((ticket) => ticket.routedAt)
+      .map((ticket) => {
+        const due = ticket.routedAt!.getTime() + QUERY_TYPES.PIN_RESET.slaMs!;
+        const done = ticket.finishedAt?.getTime();
+        return {
+          done,
+          within: done !== undefined && done <= due,
+          missed: (done ?? now) > due,
+          successful: ticket.outcome === 'Successful PIN reset',
+        };
+      });
+    const count = (test: (item: (typeof pinResets)[number]) => boolean) =>
+      pinResets.filter(test).length;
     return {
       ticketsCreated: visible.length,
       ticketsResolved: visible.filter((ticket) =>
@@ -1809,11 +2256,9 @@ export class AppService {
       ticketsOpen: visible.filter(
         (ticket) => !CLOSED_STATES.includes(ticket.status),
       ).length,
-      inboundMessages: inbound.length,
-      outboundMessages: outbound.length,
-      failedOutboundMessages: outbound.filter(
-        (message) => message.state === 'FAILED',
-      ).length,
+      inboundMessages: sum(inbound.map((row) => row.count)),
+      outboundMessages: sum(outbound.map((row) => row.count)),
+      failedOutboundMessages: sum(outbound.map((row) => row.failed)),
       averageFirstResponseMinutes: average(responseSamples),
       averageResolutionMinutes: average(resolutionSamples),
       escalations: visible.filter((ticket) => ticket.status === 'ESCALATED')
@@ -1827,8 +2272,15 @@ export class AppService {
           ticket.slaDueAt &&
           new Date(ticket.slaDueAt).getTime() < now,
       ).length,
-      pinResetsHandled: pinResetHandled.length,
-      pinResetsWithinSla: withinSla.length,
+      pinResetsWithinSla: count((item) => item.within),
+      pinResetsMissedSla: count((item) => item.missed),
+      pinResetsMissedStillOpen: count(
+        (item) => item.missed && item.done === undefined,
+      ),
+      pinResetsWithinSlaSuccessful: count(
+        (item) => item.within && item.successful,
+      ),
+      pinResetsSuccessful: count((item) => item.successful),
       byQueryType: tally(
         visible.map((ticket) => ticket.queryTypeLabel ?? 'Not selected'),
       ),
@@ -1855,12 +2307,14 @@ export class AppService {
     };
   }
 
-  async reportCsv(actor: Access) {
+  async reportCsv(actor: Access, range: { from?: string; to?: string } = {}) {
     const user = actor.id;
     requirePermission(actor, 'reports.export');
-    const report = await this.reports(actor);
+    const report = await this.reports(actor, range);
     const rows = [
       ['metric', 'value'],
+      ['from', range.from || 'start'],
+      ['to', range.to || 'now'],
       ...Object.entries(report)
         .filter(([, value]) => typeof value === 'number')
         .map(([metric, value]) => [metric, String(value)]),
@@ -1876,6 +2330,8 @@ export class AppService {
     ];
     await this.audits.recordNow(null, user, 'REPORT_EXPORTED', {
       report: 'summary',
+      ...(range.from ? { from: range.from } : {}),
+      ...(range.to ? { to: range.to } : {}),
     });
     return toCsv(rows);
   }
@@ -1954,10 +2410,35 @@ export class AppService {
   }
 }
 
-function toCsv(rows: string[][]) {
+/** The moment a Lusaka day (YYYY-MM-DD) starts, or undefined when none is given. */
+function lusakaDayStart(day: string | undefined, name: string) {
+  if (!day) return undefined;
+  const start = /^\d{4}-\d{2}-\d{2}$/.test(day)
+    ? new Date(`${day}T00:00:00.000Z`)
+    : undefined;
+  if (
+    !start ||
+    Number.isNaN(start.getTime()) ||
+    start.toISOString().slice(0, 10) !== day
+  )
+    throw new BadRequestException(`${name} must be a date (YYYY-MM-DD)`);
+  return new Date(start.getTime() - LUSAKA_OFFSET_MS);
+}
+
+/**
+ * Spreadsheets run cells starting with = + - @ as formulas, and some values come from
+ * outside (names, locations). A leading apostrophe makes them plain text; plain numbers
+ * and phone numbers can't be formulas and are left alone.
+ */
+const csvSafe = (value: string) =>
+  /^\s*[=+\-@]/.test(value) && !/^[+-]?\d+(\.\d+)?$/.test(value)
+    ? `'${value}`
+    : value;
+
+export function toCsv(rows: string[][]) {
   return rows
     .map((row) =>
-      row.map((value) => `"${String(value).replaceAll('"', '""')}"`).join(','),
+      row.map((value) => `"${csvSafe(String(value)).replaceAll('"', '""')}"`).join(','),
     )
     .join('\n');
 }

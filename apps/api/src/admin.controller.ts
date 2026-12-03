@@ -58,6 +58,27 @@ export class AdminController {
     return this.admin.resetPassword(actor, id);
   }
 
+  /** Lost phone: a new authenticator app and a new one-time password. */
+  @Post('staff/:id/reset-authenticator')
+  resetAuthenticator(@CurrentActor() actor: Actor, @Param('id') id: string) {
+    return this.admin.resetAuthenticator(actor, id);
+  }
+
+  // ---------- your own availability ----------
+
+  @Get('me/availability')
+  availability(@CurrentActor() actor: Actor) {
+    return this.admin.availability(actor);
+  }
+
+  @Post('me/availability')
+  setAvailability(
+    @CurrentActor() actor: Actor,
+    @Body() body: { available?: unknown },
+  ) {
+    return this.admin.setAvailability(actor, body?.available);
+  }
+
   // ---------- field agents ----------
 
   /** Any signed-in staff member can look agents up. */

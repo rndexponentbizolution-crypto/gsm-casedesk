@@ -32,9 +32,11 @@ Without `CLAMAV_HOST`, attachments are stored and served as `NOT_SCANNED` and th
 ## 4. API environment
 Required: `NODE_ENV=production`, `DATABASE_URL`, `KEYCLOAK_URL`, `KEYCLOAK_REALM`, `KEYCLOAK_AUDIENCE`, `KEYCLOAK_ADMIN_CLIENT_SECRET`, `WEB_ORIGIN` (the web URL, for CORS), the `S3_*` settings, `CLAMAV_HOST`.
 Live WhatsApp additionally: `SIMULATION_ENABLED=false`, `META_APP_SECRET`, `META_VERIFY_TOKEN`, `META_ACCESS_TOKEN`, `META_PHONE_NUMBER_ID`, `META_GRAPH_VERSION`, and `META_WABA_ID` (the WhatsApp Business Account id, for message templates; the API starts without it but warns).
-Optional: `KEYCLOAK_ISSUER` (if the API reaches Keycloak on a different URL than browsers), `RATE_LIMIT_PER_MINUTE` (default 300 per client IP), `TRUST_PROXY` (default 1 hop in production), `SWAGGER_ENABLED=true` (API docs are off in production by default), `WORKERS_ENABLED=false` (to run an API instance that serves requests but does not send/process messages or run the retention job).
+Optional: `KEYCLOAK_ISSUER` (if the API reaches Keycloak on a different URL than browsers), `RATE_LIMIT_PER_MINUTE` (default 300 per client IP), `TRUST_PROXY` (default 1 hop in production), `SWAGGER_ENABLED=true` (API docs are off in production by default), `WORKERS_ENABLED=false` (to run an API instance that serves requests but does not send/process messages, hand out waiting tickets or run the retention job).
 
-Allowlist: `UNREGISTERED_BLOCK_AFTER` (default 3 messages before an unknown number is blocked), `DEFAULT_COUNTRY_CODE` (default `260`: CSV numbers starting with 0 get it; set it empty to refuse local numbers). Error tracking: `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_TRACES_SAMPLE_RATE` (default 0, no performance tracing).
+Allowlist: `UNREGISTERED_BLOCK_AFTER` (default 3 messages before an unknown number is blocked), `DEFAULT_COUNTRY_CODE` (default `260`: CSV numbers starting with 0 get it; set it empty to refuse local numbers). Alerts: `ALERT_WEBHOOK_URL` (a Slack, Mattermost or Google Chat incoming webhook) receives every alert in step 7; field agent numbers never appear in full, but staff names and ticket references do. Source maps for browser errors: build the web image with `SENTRY_ORG` and `SENTRY_PROJECT` build args and `--secret id=sentry_auth_token,env=SENTRY_AUTH_TOKEN`. Error tracking: `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_TRACES_SAMPLE_RATE` (default 0, no performance tracing).
+
+Escalation email: `EMAIL_ENABLED=true`, `SMTP_USER`, `SMTP_PASSWORD`; optional `SMTP_HOST` (default Gmail), `SMTP_PORT` (default 465), `EMAIL_FROM`, `ESCALATION_EMAIL_TO` (default the GSM back office address). For Gmail: use an account made for this, turn on 2-Step Verification, create an app password, and put it in the platform's secret store. Then send yourself a test: `node dist/cli/email-test.js --to you@example.com`. When staff send an escalation response, CaseDesk emails the reference, reason, deadline, needed documents, field agent name and store, the last 4 digits of numbers, and a link. It never sends files or NRC numbers. Failed emails are retried for about 45 minutes, then shown under **Operations**. An email interrupted mid-send can arrive twice. Changing a ticket's status to Escalated by hand sends nothing.
 
 Retention, in days; unset keeps everything. The API applies them once a day (and a minute after starting):
 - `RETENTION_TICKET_DAYS`: CLOSED tickets are deleted this long after closing, with their messages, attachments and stored files, assignments and status history. Tickets with a message still in the outbox (pending, failed or unconfirmed) wait until that is settled, and the ticket holding the highest reference is kept so numbers are never reused. Each batch is recorded in the audit log by reference. A ticket's audit events are kept (they follow `RETENTION_AUDIT_DAYS`).
@@ -64,12 +66,13 @@ How it behaves live:
 - A send interrupted mid-request is marked **Unconfirmed** rather than re-sent, because it may already have arrived.
 - Supervisors see all of this under **Operations** (and a banner on the dashboard), with Retry and Dismiss.
 
-- **The 24-hour window.** WhatsApp only accepts free-form messages (text and files) within 24 hours of the field agent's last message. After that, the conversation's reply box is replaced by the approved templates: staff pick one, fill its variables, check the preview and send it. Once the agent replies, the window reopens. The API also refuses free-form sends outside the window, so they never reach Meta and fail. Templates with a media header, a variable in the header, or a link button with a variable are listed but can't be sent from CaseDesk yet.
+- **The 24-hour window.** WhatsApp only accepts free-form messages (text and files) within 24 hours of the field agent's last message. After that, the conversation's reply box is replaced by the approved templates: staff pick one, fill its variables, check the preview and send it. Once the agent replies, the window reopens. The API also refuses free-form sends outside the window, so they never reach Meta and fail. Media headers (staff attach the file when sending), header variables and link-button variables are supported; templates with other button types (copy code, catalogue, flow...) are listed but can't be sent from CaseDesk.
 
 ## 7. Monitoring and operations
 - **Uptime:** alert on `GET /health` (returns `"status": "degraded"` when the database is unreachable).
-- **Audit integrity:** run `npm run audit:verify` (container: `node dist/cli/audit-verify.js`) nightly; it exits 1 if any audit event was altered or removed. Supervisors can also call `GET /api/audit/verify`.
-- **Failed/stuck messages:** the Operations page; consider alerting when the dashboard counts are non-zero.
+- **Alerts:** set `ALERT_WEBHOOK_URL`. CaseDesk posts once about each: a ticket close to missing its SLA (last 20%, at least 2 minutes and at most 4 hours before) and one that has missed it; a ticket nobody has taken for a minute; a WhatsApp message that failed or may not have arrived; messages backing up for 5 minutes; escalation emails not going out; Meta refusing or not answering CaseDesk (checked every 5 minutes), and when it recovers; an altered audit trail; a blocked number. Alerts are kept for 30 days under **Operations** whether or not chat is set up, and are retried for an hour if chat is down. CaseDesk can't report that it is itself down: keep the uptime check above.
+- **Audit integrity:** checked automatically once a day. To run it by hand: `npm run audit:verify` (container: `node dist/cli/audit-verify.js`); it exits 1 if any audit event was altered or removed. Supervisors can also call `GET /api/audit/verify`.
+- **Failed/stuck messages:** the Operations page, and the alerts above.
 - **Logs:** ship API and Keycloak logs to the log service MTN approves.
 - **Error tracking:** **(you)** create a project in Sentry, or a Sentry-compatible service MTN approves (self-hosted Sentry or GlitchTip keep the data in-house; Sentry's EU region is another option). Set `SENTRY_DSN` (and optionally `SENTRY_ENVIRONMENT`) on the API, and `NEXT_PUBLIC_SENTRY_DSN` as a web build argument. The API reports unexpected request errors (not 4xx) and worker failures (message processing, delivery give-ups, retention, Meta blocks); the web app reports crashes in the browser. No request bodies, headers, cookies or user details are sent, and phone numbers in error messages are masked. The API logs "Error tracking: on" at startup; trigger a test by stopping the database briefly and checking an event arrives.
 - **Backups:** monthly restore drill of the database and a sample of attachments.
@@ -77,10 +80,12 @@ How it behaves live:
 ## 8. Security checklist (you)
 - [ ] MTN security/privacy/compliance approval recorded (ACCEPTANCE_CHECKLIST.md)
 - [ ] Penetration test of the deployed system, findings fixed
+- [ ] Pilot completed and approved ([PILOT.md](PILOT.md))
 - [ ] 2FA on every admin account: GitHub, Vercel, Render (or replacements), Meta Business, the cloud/database/storage consoles, Keycloak admin
 - [ ] Secrets only in the platforms' secret stores; development values nowhere (generate fresh ones; never reuse the local `.env`)
 - [ ] Keycloak admin console reachable only from the admin network, with its own strong password
 - [ ] Data retention periods agreed and configured (`RETENTION_*` settings, previewed with `--dry-run`, plus the bucket lifecycle rule)
+- [ ] Escalation email account and content approved (staff and field agent names leave CaseDesk; a business mail account rather than a personal one)
 - [ ] Error tracking provider approved (where its data lives) and `SENTRY_DSN` / `NEXT_PUBLIC_SENTRY_DSN` set; a test error seen arriving
 - [ ] Field agent allowlist imported and checked before go-live (anyone missing will be warned and blocked after 3 messages)
 
@@ -89,3 +94,7 @@ How it behaves live:
 - **WhatsApp problems:** set `SIMULATION_ENABLED=true` and redeploy to stop all sending. Messages already queued stay in the outbox and resume when live mode returns; check Operations afterwards.
 - **Bad deploy:** redeploy the previous image. Migrations only add columns, tables and indexes (and drop the audit-to-ticket foreign key), so the previous version still runs against the newer schema.
 - **Retention deleted too much:** deleted data comes back only from a database backup (point-in-time restore) and bucket versioning. Remove or raise the `RETENTION_*` settings first, so the next daily pass does not repeat it.
+
+## End-to-end tests
+
+`npm run test:e2e` (needs Docker and Chrome) builds and starts the whole platform with throwaway Postgres and Keycloak containers on its own ports, then drives it in a browser: first sign-in with an authenticator, staff and field agent setup, a PIN reset, simultaneous edits, closing and searching cases, and an authenticator reset. It reads no real settings, but it replaces `apps/web/.next` with a test build, so run `npm run build` again before starting the web app from that folder. Logs, screenshots and traces go to `e2e/.output`. CI runs it on every push.

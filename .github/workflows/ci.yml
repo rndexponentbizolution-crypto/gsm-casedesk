@@ -31,8 +31,31 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm install --legacy-peer-deps
+      - run: npm run lint --workspace=@gsm-casedesk/web
       - run: npm run build --workspace=@gsm-casedesk/api
       - run: npm run build --workspace=@gsm-casedesk/web
       - run: npm run db:deploy --workspace=@gsm-casedesk/api
       - run: npm run db:seed --workspace=@gsm-casedesk/api
       - run: npm run test --workspace=@gsm-casedesk/api -- --runInBand
+
+  # The whole platform in a browser, with a real Keycloak (Docker and Chrome are
+  # already on GitHub's runners).
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm install --legacy-peer-deps
+      - run: npx prisma generate
+        working-directory: apps/api
+      - run: npm run test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-output
+          path: e2e/.output
+          include-hidden-files: true

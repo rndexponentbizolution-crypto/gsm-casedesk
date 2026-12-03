@@ -10,15 +10,19 @@ const PLACEHOLDER = /\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g;
 
 /** What the field agent will see; unfilled variables stay as {{1}}. Mirrors the API's renderTemplate. */
 export function renderTemplate(template: WhatsAppTemplate, values: string[]) {
-  const body = template.body.replace(PLACEHOLDER, (whole, key: string) => {
-    const index = template.params.indexOf(key);
-    return index >= 0 && values[index]?.trim() ? values[index].trim() : whole;
-  });
-  return [template.header, body, template.footer].filter(Boolean).join("\n\n");
+  const fill = (text: string, part: string, button?: number) =>
+    text.replace(PLACEHOLDER, (whole, key: string) => {
+      const index = template.fields.findIndex((field) => field.part === part && field.key === key && field.index === button);
+      return index >= 0 && values[index]?.trim() ? values[index].trim() : whole;
+    });
+  const links = template.fields.filter((field) => field.part === "button").map((field) => `${field.text}: ${fill(field.url ?? "", "button", field.index)}`);
+  return [template.header && fill(template.header, "header"), fill(template.body, "body"), template.footer, ...links].filter(Boolean).join("\n\n");
 }
 
 /** Meta rejects variables containing new lines, tabs or more than 4 spaces in a row. */
 const invalidValue = (value: string) => /[\n\t]| {5,}/.test(value);
+
+const HEADER_ACCEPT = { image: ".jpg,.jpeg,.png", video: ".mp4", document: ".pdf,.doc,.docx,.xls,.xlsx,.txt" };
 
 /**
  * Picks an approved WhatsApp template, fills its variables and sends it. The only
@@ -29,6 +33,7 @@ export function TemplateSender({ ticket, onClose }: { ticket: Ticket; onClose?: 
   const send = useSendTemplate(ticket.id);
   const [chosen, setChosen] = useState<WhatsAppTemplate | null>(null);
   const [values, setValues] = useState<string[]>([]);
+  const [file, setFile] = useState<File | null>(null);
   const templates = useMemo(
     () => [...(catalogue.data?.templates ?? [])].sort((a, b) => Number(b.sendable) - Number(a.sendable)),
     [catalogue.data],
@@ -36,16 +41,21 @@ export function TemplateSender({ ticket, onClose }: { ticket: Ticket; onClose?: 
 
   const choose = (template: WhatsAppTemplate | null) => {
     setChosen(template);
-    setValues(template ? template.params.map(() => "") : []);
+    setValues(template ? template.fields.map(() => "") : []);
+    setFile(null);
     send.reset();
   };
 
-  const ready = chosen && values.every((value) => value.trim() && !invalidValue(value.trim()));
+  const badValue = (template: WhatsAppTemplate, index: number) => {
+    const value = (values[index] ?? "").trim();
+    return invalidValue(value) || (template.fields[index].part === "button" && /\s/.test(value));
+  };
+  const ready = chosen && (!chosen.headerMedia || file) && values.every((value, index) => value.trim() && !badValue(chosen, index));
 
   const submit = () => {
     if (!chosen || !ready || send.isPending) return;
     send.mutate(
-      { name: chosen.name, language: chosen.language, values: values.map((value) => value.trim()) },
+      { name: chosen.name, language: chosen.language, values: values.map((value) => value.trim()), file: file ?? undefined },
       { onSuccess: () => choose(null) },
     );
   };
@@ -113,13 +123,25 @@ export function TemplateSender({ ticket, onClose }: { ticket: Ticket; onClose?: 
           </ul>
         ) : (
           <div className="space-y-3">
-            {chosen.params.map((param, index) => {
+            {chosen.headerMedia && (
+              <label className="block">
+                <span className="mb-1 block text-[11px] font-medium text-slate-600">Header {chosen.headerMedia}</span>
+                <input
+                  type="file"
+                  accept={HEADER_ACCEPT[chosen.headerMedia]}
+                  onChange={(event) => setFile(event.target.files?.[0] ?? null)}
+                  className="block w-full text-xs text-slate-600 file:mr-2 file:rounded-md file:border-0 file:bg-slate-100 file:px-2.5 file:py-1.5 file:text-xs file:font-medium file:text-slate-700"
+                />
+              </label>
+            )}
+            {chosen.fields.map((field, index) => {
               const value = values[index] ?? "";
-              const bad = invalidValue(value.trim());
+              const bad = badValue(chosen, index);
               return (
-                <label key={param} className="block">
+                <label key={`${field.part}:${field.index ?? ""}:${field.key}`} className="block">
                   <span className="mb-1 block text-[11px] font-medium text-slate-600">
-                    Variable <code className="rounded bg-slate-100 px-1">{`{{${param}}}`}</code>
+                    {field.part === "body" ? "Variable " : ""}
+                    <code className="rounded bg-slate-100 px-1">{field.label}</code>
                   </span>
                   <input
                     value={value}
@@ -131,13 +153,13 @@ export function TemplateSender({ ticket, onClose }: { ticket: Ticket; onClose?: 
                     aria-invalid={bad}
                     autoFocus={index === 0}
                   />
-                  {bad && <span className="mt-0.5 block text-[11px] text-red-700">No line breaks, tabs or long runs of spaces.</span>}
+                  {bad && <span className="mt-0.5 block text-[11px] text-red-700">{field.part === "button" ? "No spaces in a link." : "No line breaks, tabs or long runs of spaces."}</span>}
                 </label>
               );
             })}
             <div>
               <p className="mb-1 text-[11px] font-medium text-slate-600">{ticket.agent.name.split(" ")[0]} will see</p>
-              <p className="whitespace-pre-wrap break-words rounded-lg bg-bubble-out px-3 py-2 text-sm text-slate-900">{renderTemplate(chosen, values)}</p>
+              <p className="whitespace-pre-wrap break-words rounded-lg bg-bubble-out px-3 py-2 text-sm text-slate-900">{file ? `📎 ${file.name}\n\n` : ""}{renderTemplate(chosen, values)}</p>
             </div>
             {send.error && <ErrorNotice error={send.error} />}
             <div className="flex justify-end">

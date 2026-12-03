@@ -9,6 +9,7 @@ import {
   parseWebhook,
   renderTemplate,
   templateMessage,
+  templateValues,
   textMessage,
   validSignature,
 } from './whatsapp';
@@ -194,6 +195,10 @@ describe('templates', () => {
       approved('named', [{ type: 'BODY', text: 'Hello {{first_name}}' }], {
         parameter_format: 'NAMED',
       }),
+      approved('with_code', [
+        { type: 'BODY', text: 'Hi' },
+        { type: 'BUTTONS', buttons: [{ type: 'COPY_CODE' }] },
+      ]),
       approved('with_image', [
         { type: 'HEADER', format: 'IMAGE' },
         { type: 'BODY', text: 'Hi' },
@@ -202,7 +207,10 @@ describe('templates', () => {
         { type: 'BODY', text: 'Hi' },
         {
           type: 'BUTTONS',
-          buttons: [{ type: 'URL', url: 'https://x.example/{{1}}' }],
+          buttons: [
+            { type: 'QUICK_REPLY', text: 'OK' },
+            { type: 'URL', text: 'Go', url: 'https://x.example/{{1}}' },
+          ],
         },
       ]),
       {
@@ -213,17 +221,21 @@ describe('templates', () => {
     expect(templates.map((t) => [t.name, t.sendable])).toEqual([
       ['follow_up', true],
       ['named', true],
-      ['with_image', false],
-      ['with_link', false],
+      ['with_code', false],
+      ['with_image', true],
+      ['with_link', true],
     ]);
     expect(templates[0]).toMatchObject({
-      params: ['1', '2'],
+      fields: [{ key: '1' }, { key: '2' }],
       named: false,
       header: 'GSM Back Office',
     });
-    expect(templates[1]).toMatchObject({ params: ['first_name'], named: true });
-    expect(templates[2].reason).toMatch(/image header/);
-    expect(templates[3].reason).toMatch(/link button variable/);
+    expect(templates[1]).toMatchObject({ fields: [{ key: 'first_name' }], named: true });
+    expect(templates[2].reason).toMatch(/copy code button/);
+    expect(templates[3]).toMatchObject({ headerMedia: 'image', fields: [] });
+    expect(templates[4].fields).toEqual([
+      { part: 'button', key: '1', label: '"Go" link {{1}}', index: 1, text: 'Go', url: 'https://x.example/{{1}}' },
+    ]);
     expect(renderTemplate(templates[0], ['Joseph', 'GSM-1'])).toBe(
       'GSM Back Office\n\nHi Joseph, case GSM-1 needs you. Joseph, reply here.\n\nDo not share your PIN',
     );
@@ -257,6 +269,32 @@ describe('templates', () => {
             { type: 'text', parameter_name: 'first_name', text: 'Joseph' },
           ],
         },
+      ],
+    });
+  });
+
+  it('keeps header, body and link variables apart even when they share a number', () => {
+    const [template] = parseTemplates([
+      approved('mixed', [
+        { type: 'HEADER', format: 'TEXT', text: 'Case {{1}}' },
+        { type: 'BODY', text: 'Hi {{1}}' },
+        { type: 'BUTTONS', buttons: [{ type: 'URL', text: 'Open', url: 'https://x.example/{{1}}' }] },
+      ]),
+    ]);
+    const values = ['GSM-1', 'Joseph', 'abc'];
+    expect(renderTemplate(template, values)).toBe(
+      'Case GSM-1\n\nHi Joseph\n\nOpen: https://x.example/abc',
+    );
+    expect(
+      templateMessage({
+        kind: 'template', to: '+260970000001', name: 'mixed', language: 'en', named: false,
+        ...templateValues(template, values),
+      }).template,
+    ).toMatchObject({
+      components: [
+        { type: 'header', parameters: [{ type: 'text', text: 'GSM-1' }] },
+        { type: 'body', parameters: [{ type: 'text', text: 'Joseph' }] },
+        { type: 'button', sub_type: 'url', index: '0', parameters: [{ type: 'text', text: 'abc' }] },
       ],
     });
   });

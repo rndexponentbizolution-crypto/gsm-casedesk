@@ -4,6 +4,7 @@
  * `live`: outbound messages go to Meta's WhatsApp Cloud API through the outbox and
  * the signed Meta webhook is the only way in.
  */
+import { emailSettings } from './email-settings';
 import { retentionSettings } from './retention';
 
 export type MessagingMode = 'simulation' | 'live';
@@ -80,6 +81,26 @@ export function validateConfig(env: NodeJS.ProcessEnv = process.env): {
   } catch (error) {
     problems.push((error as Error).message);
   }
+
+  try {
+    if (!emailSettings(env) && production)
+      warnings.push(
+        'EMAIL_ENABLED is not true: CaseDesk does not email the back office about escalations.',
+      );
+  } catch (error) {
+    problems.push((error as Error).message);
+  }
+
+  const alertUrl = env.ALERT_WEBHOOK_URL?.trim();
+  if (alertUrl && !URL.canParse(alertUrl))
+    problems.push('ALERT_WEBHOOK_URL is not a valid URL.');
+  else if (alertUrl && production && !alertUrl.startsWith('https://'))
+    warnings.push('ALERT_WEBHOOK_URL is not https.');
+
+  if (production && !alertUrl)
+    warnings.push(
+      'ALERT_WEBHOOK_URL is not set: SLA, delivery and security alerts only appear in CaseDesk, not in chat.',
+    );
 
   if (production) {
     if (!env.WEB_ORIGIN?.trim())

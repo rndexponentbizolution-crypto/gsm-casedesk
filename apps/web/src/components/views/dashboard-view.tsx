@@ -4,7 +4,7 @@ import { AlertTriangle, ArrowRight, Inbox } from "lucide-react";
 import Link from "next/link";
 import { useMemo } from "react";
 import { useDashboard, useReports, useTickets } from "@/lib/api";
-import { awaitingReply, formatDuration, isOpen, slaState, STATUS_LABEL, withBot } from "@/lib/format";
+import { awaitingReply, formatDuration, slaState, STATUS_LABEL, withBot } from "@/lib/format";
 import { useIdentity } from "@/lib/identity";
 import { useNow } from "@/lib/use-now";
 import { BarList, DateColumns, lastNDays, Meter, StatTile } from "../charts";
@@ -34,9 +34,8 @@ export function DashboardView() {
         .slice(0, 6),
     [mine],
   );
-  const open = mine.filter(isOpen);
   const byStatus = (Object.keys(STATUS_LABEL) as Array<keyof typeof STATUS_LABEL>)
-    .map((status) => ({ label: STATUS_LABEL[status], value: mine.filter((ticket) => ticket.status === status).length }))
+    .map((status) => ({ label: STATUS_LABEL[status], value: dashboard.data?.byStatus[status] ?? 0 }))
     .filter((item) => item.value > 0);
 
   const today = now ? new Date(now).toDateString() : null;
@@ -45,11 +44,8 @@ export function DashboardView() {
   const inbound = days.map((day) => reports.data?.inboundByDate[day] ?? 0);
   const outbound = days.map((day) => reports.data?.outboundByDate[day] ?? 0);
 
-  // Computed from timestamps here: the API's report rounds to whole minutes, which hides fast replies.
-  const responded = mine.filter((ticket) => ticket.firstResponseAt);
-  const avgFirstResponseMs = responded.length
-    ? responded.reduce((sum, ticket) => sum + (new Date(ticket.firstResponseAt!).getTime() - new Date(ticket.createdAt).getTime()), 0) / responded.length
-    : null;
+  const responded = dashboard.data?.respondedTickets ?? 0;
+  const avgFirstResponseMs = dashboard.data?.averageFirstResponseMs ?? null;
 
   const breached = now ? mine.filter((ticket) => slaState(ticket, now).level === "breached").length : 0;
 
@@ -109,7 +105,7 @@ export function DashboardView() {
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,2fr)]">
         <div className="flex flex-col justify-between rounded-xl bg-sidebar p-6 text-white">
           <p className="text-sm text-slate-400">{isSupervisor ? "Open cases across the desk" : "Your open cases"}</p>
-          {loading ? <Skeleton className="my-3 h-14 w-24 bg-white/10" /> : <p className="my-2 text-6xl font-semibold tracking-tight">{open.length}</p>}
+          {loading ? <Skeleton className="my-3 h-14 w-24 bg-white/10" /> : <p className="my-2 text-6xl font-semibold tracking-tight">{mine.length}</p>}
           <p className="text-sm text-slate-400">
             {waiting.length ? (
               <>
@@ -137,7 +133,7 @@ export function DashboardView() {
           <StatTile
             label="Avg first response"
             value={loading ? "…" : avgFirstResponseMs === null ? "—" : formatDuration(avgFirstResponseMs)}
-            hint={responded.length ? `Across ${responded.length} answered ticket${responded.length === 1 ? "" : "s"}` : "No replies yet"}
+            hint={responded ? `Across ${responded} answered ticket${responded === 1 ? "" : "s"}` : "No replies yet"}
           />
         </div>
       </div>
@@ -165,13 +161,13 @@ export function DashboardView() {
             <ul className="divide-y divide-slate-100">
               {waiting.map((ticket) => (
                 <li key={ticket.id}>
-                  <Link href={isSupervisor ? "/tickets/all" : "/tickets"} className="flex items-center gap-3 px-5 py-3 hover:bg-slate-50">
+                  <Link href={`${isSupervisor ? "/tickets/all" : "/tickets"}?ticket=${ticket.id}`} className="flex items-center gap-3 px-5 py-3 hover:bg-slate-50">
                     <Avatar name={ticket.agent.name} size={34} />
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-medium text-slate-900">
                         {ticket.agent.name} <span className="font-mono text-xs font-normal text-amber-700">{ticket.reference}</span>
                       </p>
-                      <p className="truncate text-xs text-slate-500">{ticket.messages.at(-1)?.body ?? ticket.subject}</p>
+                      <p className="truncate text-xs text-slate-500">{ticket.lastMessage?.body || ticket.subject}</p>
                     </div>
                     <div className="hidden text-right sm:block">
                       <div className="flex items-center justify-end gap-1.5">

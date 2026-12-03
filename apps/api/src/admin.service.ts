@@ -25,6 +25,7 @@ import {
 } from './permissions';
 import { PrismaService } from './prisma.service';
 import { readAllowlistCsv } from './allowlist-import';
+import { RoutingService } from './routing';
 import { UnregisteredSendersService } from './unregistered';
 
 const DEFAULT_TEAM = 'Zambia Field Support';
@@ -93,6 +94,7 @@ export class AdminService {
     private readonly audits: AuditService,
     private readonly keycloak: KeycloakAdmin,
     private readonly unregistered: UnregisteredSendersService,
+    private readonly routing: RoutingService,
   ) {}
 
   /**
@@ -288,13 +290,55 @@ export class AdminService {
           ? 'STAFF_REACTIVATED'
           : 'STAFF_UPDATED';
     await this.audits.recordNow(null, actor.id, type, { staffId: keycloakId, changed });
-    const open =
-      data.active === false
-        ? await this.prisma.ticketAssignment.count({
-            where: { active: true, userId: user.id, ticket: { status: { notIn: ['RESOLVED', 'CLOSED'] } } },
-          })
-        : 0;
-    return { staff: this.toStaff(user), openTicketsToReassign: open };
+    // If they can no longer work tickets, theirs go back in the queue; then hand waiting
+    // tickets out (this person may have become available). If this fails, the routing
+    // sweep does it shortly: the account change itself has been made.
+    const released = await this.routing.release(user.id).catch(() => 0);
+    await this.routing.sweep();
+    return { staff: this.toStaff(user), ticketsReleased: released };
+  }
+
+  // ---------- your own availability ----------
+
+  async availability(actor: Access) {
+    const user = await this.prisma.user.findUniqueOrThrow({ where: { keycloakId: actor.id } });
+    return { available: user.availability };
+  }
+
+  /** Staff say for themselves whether they are taking new tickets. */
+  async setAvailability(actor: Access, available: unknown) {
+    requirePermission(actor, 'tickets.reply');
+    if (typeof available !== 'boolean')
+      throw new BadRequestException('available must be true or false');
+    const { count } = await this.prisma.user.updateMany({
+      where: { keycloakId: actor.id, availability: !available },
+      data: { availability: available },
+    });
+    if (count)
+      await this.audits.recordNow(null, actor.id, 'STAFF_AVAILABILITY_CHANGED', {
+        staffId: actor.id,
+        available,
+      });
+    if (available) await this.routing.sweep();
+    return { available };
+  }
+
+  /**
+   * For a lost or replaced phone. The password is reset too: otherwise anyone who knew
+   * the old one could sign in first and register their own authenticator.
+   */
+  async resetAuthenticator(actor: Access, keycloakId: string) {
+    requirePermission(actor, 'staff.manage');
+    if (keycloakId === actor.id)
+      throw new BadRequestException("You can't reset your own authenticator. Ask another administrator.");
+    const existing = await this.prisma.user.findUnique({ where: { keycloakId } });
+    if (!existing) throw new NotFoundException('Staff member not found');
+    const password = temporaryPassword();
+    await this.keycloak.resetPassword(keycloakId, password);
+    await this.keycloak.resetAuthenticator(keycloakId);
+    await this.keycloak.logout(keycloakId).catch(() => undefined);
+    await this.audits.recordNow(null, actor.id, 'STAFF_AUTHENTICATOR_RESET', { staffId: keycloakId });
+    return { temporaryPassword: password };
   }
 
   async resetPassword(actor: Access, keycloakId: string) {

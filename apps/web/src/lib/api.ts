@@ -1,6 +1,6 @@
 "use client";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useIdentity, type Permission, type Role } from "./identity";
 import { authHeaders, handleUnauthorized } from "./session";
 
@@ -115,6 +115,16 @@ export type Ticket = {
   agent: { id: string; name: string; phone: string; region?: string | null; storeName?: string | null; shopType?: string | null };
   messages: Message[];
   audit: AuditEvent[];
+  /** Tickets from the same field agent; only when fetched by id. */
+  agentTickets?: { total: number; open: number };
+  /** The latest escalation email from CaseDesk, if it sends them. */
+  escalationEmail: { status: string; to: string; sentAt: string | null } | null;
+};
+
+/** A ticket as lists show it: no conversation, activity or identity details. */
+export type TicketSummary = Omit<Ticket, "messages" | "audit" | "details" | "escalationEmail" | "agentTickets"> & {
+  details: Pick<CaseDetails, "msisdn">;
+  lastMessage: { direction: string; sender: string | null; body: string; mediaType: string | null } | null;
 };
 
 export type Workload = { id: string; name: string; available: boolean; capacity?: number; activeTickets: number };
@@ -127,6 +137,9 @@ export type Dashboard = {
   assigned: number;
   escalated: number;
   resolved: number;
+  byStatus: Partial<Record<TicketStatus, number>>;
+  averageFirstResponseMs: number | null;
+  respondedTickets: number;
   withBot?: number;
   slaBreached?: number;
   failedOutbound: number;
@@ -146,8 +159,11 @@ export type Report = {
   escalations: number;
   unassignedCases: number;
   slaBreachedOpen?: number;
-  pinResetsHandled?: number;
-  pinResetsWithinSla?: number;
+  pinResetsWithinSla: number;
+  pinResetsMissedSla: number;
+  pinResetsMissedStillOpen: number;
+  pinResetsWithinSlaSuccessful: number;
+  pinResetsSuccessful: number;
   byQueryType?: Record<string, number>;
   outcomes?: Record<string, number>;
   assignmentDistribution: Array<{ name: string; tickets: number }>;
@@ -238,13 +254,62 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
 
 // ---------- queries ----------
 
+/** Retry outages, not refusals. */
+const refused = (error: Error | null) => error instanceof ApiError && error.status >= 400 && error.status < 500;
+const retryOutage = (count: number, error: Error) => count < 2 && !refused(error);
+
+/** Every open ticket the user may see. */
 export function useTickets() {
   const { identity } = useIdentity();
   return useQuery({
     queryKey: ["tickets", identity.id],
-    queryFn: () => apiFetch<Ticket[]>("/api/tickets"),
+    queryFn: () => apiFetch<TicketSummary[]>("/api/tickets"),
     // PIN resets carry a 5-minute SLA, so keep the queue fresh.
     refetchInterval: 8_000,
+  });
+}
+
+/** Closed tickets, searched on the server and loaded a page at a time. */
+export function useClosedTickets(filter: { q: string; type: string; mine: boolean }, enabled: boolean) {
+  const { identity } = useIdentity();
+  return useInfiniteQuery({
+    queryKey: ["closed-tickets", identity.id, filter],
+    queryFn: ({ pageParam }) => {
+      const params = new URLSearchParams();
+      if (filter.q) params.set("q", filter.q);
+      if (filter.type) params.set("type", filter.type);
+      if (filter.mine) params.set("mine", "1");
+      if (pageParam) params.set("cursor", pageParam);
+      return apiFetch<{ items: TicketSummary[]; total: number; nextCursor: string | null }>(`/api/tickets/closed?${params}`);
+    },
+    initialPageParam: "",
+    getNextPageParam: (page) => page.nextCursor ?? undefined,
+    placeholderData: keepPreviousData,
+    enabled,
+  });
+}
+
+/** One ticket with its conversation, casework and activity. */
+export function useTicket(id: string | null) {
+  const { identity } = useIdentity();
+  return useQuery({
+    queryKey: ["ticket", identity.id, id],
+    queryFn: () => apiFetch<Ticket>(`/api/tickets/${id}`),
+    enabled: Boolean(id),
+    retry: retryOutage,
+    // A refusal (reassigned away, or deleted) is final; every refused request is audited.
+    refetchInterval: (query) => (refused(query.state.error) ? false : 5_000),
+    refetchOnWindowFocus: (query) => !refused(query.state.error),
+  });
+}
+
+/** Ticket counts per field agent. */
+export function useFieldAgentActivity() {
+  const { identity } = useIdentity();
+  return useQuery({
+    queryKey: ["field-agent-activity", identity.id],
+    queryFn: () => apiFetch<Array<{ agentId: string; total: number; open: number; last: string }>>("/api/field-agents/activity"),
+    refetchInterval: 30_000,
   });
 }
 
@@ -257,12 +322,19 @@ export function useDashboard() {
   });
 }
 
-export function useReports() {
+/** Lusaka days (YYYY-MM-DD), inclusive; empty means no limit. */
+export type ReportRange = { from: string; to: string };
+const rangeQuery = ({ from, to }: ReportRange) => {
+  const query = new URLSearchParams({ ...(from && { from }), ...(to && { to }) }).toString();
+  return query && `?${query}`;
+};
+
+export function useReports(range: ReportRange = { from: "", to: "" }) {
   const { identity, can } = useIdentity();
   return useQuery({
-    queryKey: ["reports", identity.id],
-    queryFn: () => apiFetch<Report>("/api/reports"),
-    enabled: can("reports.view"),
+    queryKey: ["reports", identity.id, range.from, range.to],
+    queryFn: () => apiFetch<Report>(`/api/reports${rangeQuery(range)}`),
+    enabled: can("reports.view") && !(range.from && range.to && range.from > range.to),
     refetchInterval: 60_000,
   });
 }
@@ -301,6 +373,40 @@ export function useOperations() {
   });
 }
 
+export type EmailIssue = { id: string; status: string; attempts: number; error: string | null; to: string; subject: string; ticketId: string; reference: string; updatedAt: string };
+
+/** Escalation emails that failed or are being retried. */
+export function useEmailIssues() {
+  const { identity, can } = useIdentity();
+  return useQuery({
+    queryKey: ["email-issues", identity.id],
+    queryFn: () => apiFetch<EmailIssue[]>("/api/operations/email"),
+    enabled: can("operations.manage"),
+    refetchInterval: 15_000,
+  });
+}
+
+export function useRetryEmail() {
+  const invalidate = useInvalidate("email-issues", "ticket");
+  return useMutation({
+    mutationFn: (id: string) => apiFetch<{ id: string; status: string }>(`/api/operations/email/${id}/retry`, { method: "POST" }),
+    onSuccess: invalidate,
+  });
+}
+
+export type Alert = { id: string; kind: "SLA" | "QUEUE" | "DELIVERY" | "SYSTEM"; text: string; ticketId: string | null; createdAt: string; sentAt: string | null };
+
+/** What CaseDesk has raised alerts about; `chat` is whether a chat webhook is set up. */
+export function useAlerts() {
+  const { identity, can } = useIdentity();
+  return useQuery({
+    queryKey: ["alerts", identity.id],
+    queryFn: () => apiFetch<{ chat: boolean; alerts: Alert[] }>("/api/alerts"),
+    enabled: can("operations.manage"),
+    refetchInterval: 15_000,
+  });
+}
+
 /** An approved template from the WhatsApp Business Account (see the API's whatsapp.ts). */
 export type WhatsAppTemplate = {
   name: string;
@@ -309,7 +415,10 @@ export type WhatsAppTemplate = {
   header: string | null;
   body: string;
   footer: string | null;
-  params: string[];
+  /** Set when the header is a file, supplied with each send. */
+  headerMedia: "image" | "video" | "document" | null;
+  /** What to fill in, in the order the API expects the values. */
+  fields: Array<{ part: "header" | "body" | "button"; key: string; label: string; index?: number; text?: string; url?: string }>;
   named: boolean;
   sendable: boolean;
   reason: string | null;
@@ -341,84 +450,101 @@ export function useHealth() {
  * After a write: patch the ticket list with the ticket the API returned (instant),
  * then refresh lists and stats in the background without blocking the UI.
  */
+const LISTS = ["tickets", "ticket", "closed-tickets", "dashboard", "reports", "operations", "field-agent-activity"];
+
 function useAfterWrite() {
   const client = useQueryClient();
   const { identity } = useIdentity();
-  return (updated?: Omit<Ticket, "assignee"> & { assignee?: string }) => {
+  return async (updated?: Ticket) => {
     if (updated?.id) {
-      client.setQueryData<Ticket[]>(["tickets", identity.id], (list) =>
-        list?.map((ticket) =>
-          ticket.id === updated.id
-            ? {
-                ...ticket,
-                ...updated,
-                assignee:
-                  updated.assignee ??
-                  (updated.assignedUserId === ticket.assignedUserId
-                    ? ticket.assignee
-                    : client
-                        .getQueryData<Dashboard>(["dashboard", identity.id])
-                        ?.workload.find((member) => member.id === updated.assignedUserId)?.name ?? "Unassigned"),
-              }
-            : ticket,
-        ),
-      );
+      const key = ["ticket", identity.id, updated.id];
+      // A refresh that started before this write must not put the old ticket back.
+      await client.cancelQueries({ queryKey: key });
+      client.setQueryData<Ticket>(key, (old) => ({ ...old, ...updated }));
     }
-    for (const key of ["tickets", "dashboard", "reports", "operations"]) void client.invalidateQueries({ queryKey: [key] });
+    for (const key of LISTS) void client.invalidateQueries({ queryKey: [key] });
+  };
+}
+
+/** After a refused or failed write, show the ticket as it really is. */
+function useRefreshTicket(ticketId: string) {
+  const client = useQueryClient();
+  const { identity } = useIdentity();
+  return () => {
+    void client.invalidateQueries({ queryKey: ["ticket", identity.id, ticketId] });
+    void client.invalidateQueries({ queryKey: ["tickets"] });
   };
 }
 
 export function useReply(ticketId: string) {
-  const { identity } = useIdentity();
+  const refresh = useRefreshTicket(ticketId);
   const afterWrite = useAfterWrite();
   return useMutation({
-    mutationFn: (input: { text: string; templateId?: string }) =>
+    mutationFn: (input: { text: string; templateId?: string; expectedStatus?: TicketStatus }) =>
       apiFetch<Ticket>(`/api/tickets/${ticketId}/reply`, { method: "POST", body: JSON.stringify(input) }),
     onSuccess: (ticket) => afterWrite(ticket),
+    onError: refresh,
   });
 }
 
 export function useChangeStatus(ticketId: string) {
-  const { identity } = useIdentity();
+  const refresh = useRefreshTicket(ticketId);
   const afterWrite = useAfterWrite();
   return useMutation({
-    mutationFn: (status: TicketStatus) =>
-      apiFetch<Ticket>(`/api/tickets/${ticketId}/status`, { method: "POST", body: JSON.stringify({ status }) }),
+    mutationFn: ({ status, from }: { status: TicketStatus; from: TicketStatus }) =>
+      apiFetch<Ticket>(`/api/tickets/${ticketId}/status`, { method: "POST", body: JSON.stringify({ status, expectedStatus: from }) }),
     onSuccess: (ticket) => afterWrite(ticket),
+    onError: refresh,
   });
 }
 
 export function useReassign(ticketId: string) {
-  const { identity } = useIdentity();
+  const refresh = useRefreshTicket(ticketId);
   const afterWrite = useAfterWrite();
   return useMutation({
-    mutationFn: (userId: string) =>
-      apiFetch<Ticket>(`/api/tickets/${ticketId}/reassign`, { method: "POST", body: JSON.stringify({ userId }) }),
+    mutationFn: ({ userId, from }: { userId: string; from: string | null }) =>
+      apiFetch<Ticket>(`/api/tickets/${ticketId}/reassign`, { method: "POST", body: JSON.stringify({ userId, expectedUserId: from }) }),
     onSuccess: (ticket) => afterWrite(ticket),
+    onError: refresh,
   });
 }
 
 export function useUpdateCase(ticketId: string) {
-  const { identity } = useIdentity();
+  const refresh = useRefreshTicket(ticketId);
   const afterWrite = useAfterWrite();
   return useMutation({
-    mutationFn: (patch: { queryType?: string; details?: Partial<CaseDetails> }) =>
+    /** `expected` is what the user saw: the API refuses to overwrite anything newer. */
+    mutationFn: (patch: { queryType?: string; details?: Partial<CaseDetails>; expected?: { queryType?: string | null; details?: Partial<CaseDetails> } }) =>
       apiFetch<Ticket>(`/api/tickets/${ticketId}/case`, { method: "PATCH", body: JSON.stringify(patch) }),
     onSuccess: (ticket) => afterWrite(ticket),
+    onError: refresh,
+  });
+}
+
+/** Send an approved WhatsApp template; `file` fills a media header. */
+export function useSendTemplate(ticketId: string) {
+  const refresh = useRefreshTicket(ticketId);
+  const afterWrite = useAfterWrite();
+  return useMutation({
+    mutationFn: ({ file, ...input }: { name: string; language: string; values: string[]; file?: File }) => {
+      let body: FormData | string = JSON.stringify(input);
+      if (file) {
+        body = new FormData();
+        body.append("name", input.name);
+        body.append("language", input.language);
+        body.append("values", JSON.stringify(input.values));
+        body.append("file", file);
+      }
+      return apiFetch<Ticket>(`/api/tickets/${ticketId}/template`, { method: "POST", body });
+    },
+    onSuccess: (ticket) => afterWrite(ticket),
+    onError: refresh,
   });
 }
 
 /** Send a file (with an optional caption) to the field agent on WhatsApp. */
-export function useSendTemplate(ticketId: string) {
-  const afterWrite = useAfterWrite();
-  return useMutation({
-    mutationFn: (input: { name: string; language: string; values: string[] }) =>
-      apiFetch<Ticket>(`/api/tickets/${ticketId}/template`, { method: "POST", body: JSON.stringify(input) }),
-    onSuccess: (ticket) => afterWrite(ticket),
-  });
-}
-
 export function useSendMedia(ticketId: string) {
+  const refresh = useRefreshTicket(ticketId);
   const afterWrite = useAfterWrite();
   return useMutation({
     mutationFn: (input: { file: File; caption?: string }) => {
@@ -428,6 +554,7 @@ export function useSendMedia(ticketId: string) {
       return apiFetch<Ticket>(`/api/tickets/${ticketId}/media`, { method: "POST", body: form });
     },
     onSuccess: (ticket) => afterWrite(ticket),
+    onError: refresh,
   });
 }
 
@@ -437,7 +564,7 @@ export function useOperationAction() {
   return useMutation({
     mutationFn: (input: { kind: "outbound" | "inbound"; id: string; action: "retry" | "dismiss" }) =>
       apiFetch<{ id: string; status: string }>(`/api/operations/${input.kind}/${input.id}/${input.action}`, { method: "POST" }),
-    onSuccess: () => afterWrite(),
+    onSuccess: () => void afterWrite(),
   });
 }
 
@@ -503,7 +630,7 @@ export function useUpdateStaff() {
   const invalidate = useInvalidate("staff", "dashboard", "tickets");
   return useMutation({
     mutationFn: ({ id, ...input }: StaffInput & { id: string }) =>
-      apiFetch<{ staff: StaffMember; openTicketsToReassign: number }>(`/api/staff/${id}`, { method: "PATCH", body: JSON.stringify(input) }),
+      apiFetch<{ staff: StaffMember; ticketsReleased: number }>(`/api/staff/${id}`, { method: "PATCH", body: JSON.stringify(input) }),
     onSuccess: invalidate,
   });
 }
@@ -511,6 +638,38 @@ export function useUpdateStaff() {
 export function useResetPassword() {
   return useMutation({
     mutationFn: (id: string) => apiFetch<{ temporaryPassword: string }>(`/api/staff/${id}/reset-password`, { method: "POST" }),
+  });
+}
+
+/** Lost phone: forces a new authenticator app and issues a one-time password. */
+export function useResetAuthenticator() {
+  return useMutation({
+    mutationFn: (id: string) => apiFetch<{ temporaryPassword: string }>(`/api/staff/${id}/reset-authenticator`, { method: "POST" }),
+  });
+}
+
+/** Whether the signed-in person is taking new tickets. */
+export function useAvailability() {
+  const { identity, can } = useIdentity();
+  return useQuery({
+    queryKey: ["availability", identity.id],
+    queryFn: () => apiFetch<{ available: boolean }>("/api/me/availability"),
+    enabled: can("tickets.reply"),
+    refetchInterval: 60_000,
+  });
+}
+
+export function useSetAvailability() {
+  const { identity } = useIdentity();
+  const client = useQueryClient();
+  const invalidate = useInvalidate("staff", "dashboard", "tickets");
+  return useMutation({
+    mutationFn: (available: boolean) =>
+      apiFetch<{ available: boolean }>("/api/me/availability", { method: "POST", body: JSON.stringify({ available }) }),
+    onSuccess: (result) => {
+      client.setQueryData(["availability", identity.id], result);
+      invalidate();
+    },
   });
 }
 
@@ -622,8 +781,9 @@ function saveCsv(csv: string, filename: string) {
   saveBlob(new Blob([csv], { type: "text/csv;charset=utf-8" }), filename);
 }
 
-export async function downloadReportCsv() {
-  saveCsv(await apiFetch<string>("/api/reports.csv"), `gsm-casedesk-report-${new Date().toISOString().slice(0, 10)}.csv`);
+export async function downloadReportCsv(range: ReportRange) {
+  const name = range.from || range.to ? `${range.from || "start"}-to-${range.to || "now"}` : new Date().toISOString().slice(0, 10);
+  saveCsv(await apiFetch<string>(`/api/reports.csv${rangeQuery(range)}`), `gsm-casedesk-report-${name}.csv`);
 }
 
 /** SOP Step 6 daily log for one day (YYYY-MM-DD). */

@@ -171,10 +171,10 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
 
   async processInbound() {
     const rows = await this.prisma.$queryRaw<InboundRow[]>`
-      UPDATE "InboundWebhookEvent" SET status = 'PROCESSING', "lockedAt" = now()
+      UPDATE "InboundWebhookEvent" SET status = 'PROCESSING', "lockedAt" = (now() AT TIME ZONE 'UTC')
       WHERE id IN (
         SELECT id FROM "InboundWebhookEvent"
-        WHERE status = 'RECEIVED' AND "nextAttemptAt" <= now()
+        WHERE status = 'RECEIVED' AND "nextAttemptAt" <= (now() AT TIME ZONE 'UTC')
         ORDER BY "createdAt" LIMIT ${BATCH}
         FOR UPDATE SKIP LOCKED)
       RETURNING id, "providerId", "rawPayload", "retryCount", "createdAt"`;
@@ -256,10 +256,10 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
 
   async processOutbox() {
     const rows = await this.prisma.$queryRaw<OutboxRow[]>`
-      UPDATE "OutboundMessageOutbox" SET status = 'SENDING', "updatedAt" = now()
+      UPDATE "OutboundMessageOutbox" SET status = 'SENDING', "updatedAt" = (now() AT TIME ZONE 'UTC')
       WHERE id IN (
         SELECT id FROM "OutboundMessageOutbox"
-        WHERE status = 'PENDING' AND "nextAttemptAt" <= now()
+        WHERE status = 'PENDING' AND "nextAttemptAt" <= (now() AT TIME ZONE 'UTC')
         ORDER BY "createdAt" LIMIT ${BATCH}
         FOR UPDATE SKIP LOCKED)
       RETURNING id, "messageId", payload, "retryCount"`;
@@ -278,8 +278,17 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
 
   private async send(payload: OutboundPayload) {
     if (payload.kind === 'text') return this.meta.send(textMessage(payload));
-    if (payload.kind === 'template')
-      return this.meta.send(templateMessage(payload));
+    if (payload.kind === 'template') {
+      const header = payload.headerFile;
+      const id = header
+        ? await this.meta.uploadMedia(
+            await this.storage.get(header.storageKey),
+            header.mimeType,
+            header.filename,
+          )
+        : undefined;
+      return this.meta.send(templateMessage(payload, id));
+    }
     const file = await this.storage.get(payload.storageKey);
     const mediaId = await this.meta.uploadMedia(file, payload.mimeType, payload.filename);
     const media: Record<string, string> = { id: mediaId };

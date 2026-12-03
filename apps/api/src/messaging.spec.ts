@@ -3,6 +3,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { AppService } from './app.service';
 import { AuditService } from './audit.service';
 import { MessagingService } from './messaging.service';
+import { RoutingService } from './routing';
 import { PrismaService } from './prisma.service';
 import { ScannerService } from './scanner';
 import { StorageService } from './storage';
@@ -110,7 +111,7 @@ describe('Live messaging', () => {
   beforeAll(async () => {
     meta = new FakeMeta();
     module = await Test.createTestingModule({
-      providers: [AppService, AuditService, MessagingService, PrismaService, ScannerService, UnregisteredSendersService],
+      providers: [AppService, AuditService, MessagingService, PrismaService, RoutingService, ScannerService, UnregisteredSendersService],
     })
       .useMocker((token) => {
         if (token === StorageService) return new MemoryStorage();
@@ -252,6 +253,9 @@ describe('Live messaging', () => {
     const row = await prisma.outboundMessageOutbox.findFirstOrThrow({ where: { status: { not: 'SENT' } } });
     expect(row).toMatchObject({ status: 'PENDING', retryCount: 1 });
     expect(row.nextAttemptAt.getTime()).toBeGreaterThan(Date.now());
+    // Not due yet, whatever the database's time zone: another pass must not send it.
+    await messaging.tick();
+    expect((await prisma.outboundMessageOutbox.findUniqueOrThrow({ where: { id: row.id } })).status).toBe('PENDING');
     // The supervisor view shows it while it is retrying.
     const ops = await messaging.operations(SUP);
     expect(ops.outbound.map((o) => o.id)).toContain(row.id);
@@ -295,7 +299,7 @@ describe('Live messaging', () => {
     await app.reply(AGENT_1, id, 'Checking');
     const row = await prisma.outboundMessageOutbox.findFirstOrThrow({ where: { status: 'PENDING' } });
     // Simulate a worker that claimed it and died ten minutes ago.
-    await prisma.$executeRaw`UPDATE "OutboundMessageOutbox" SET status = 'SENDING', "updatedAt" = now() - interval '10 minutes' WHERE id = ${row.id}`;
+    await prisma.$executeRaw`UPDATE "OutboundMessageOutbox" SET status = 'SENDING', "updatedAt" = (now() AT TIME ZONE 'UTC') - interval '10 minutes' WHERE id = ${row.id}`;
     const before = meta.sent.length;
     await messaging.tick();
     expect((await prisma.outboundMessageOutbox.findUniqueOrThrow({ where: { id: row.id } })).status).toBe('AMBIGUOUS');
@@ -382,7 +386,11 @@ describe('Live messaging', () => {
       header: null,
       body: 'Hi {{1}}, we need more information on case {{2}}.',
       footer: 'GSM Back Office',
-      params: ['1', '2'],
+      headerMedia: null,
+      fields: [
+        { part: 'body', key: '1', label: '{{1}}' },
+        { part: 'body', key: '2', label: '{{2}}' },
+      ],
       named: false,
       sendable: true,
       reason: null,
@@ -423,6 +431,42 @@ describe('Live messaging', () => {
     expect(types).toEqual(
       expect.arrayContaining(['TEMPLATE_SUBMITTED', 'MESSAGE_SENT']),
     );
+
+    // A template with a document header, a body variable and a link variable.
+    const form: WhatsAppTemplate = {
+      ...template,
+      name: 'form',
+      body: 'Hi {{1}}',
+      footer: null,
+      headerMedia: 'document',
+      fields: [
+        { part: 'body', key: '1', label: '{{1}}' },
+        { part: 'button', key: '1', label: 'Open', index: 1, text: 'Open', url: 'https://x.example/{{1}}' },
+      ],
+    };
+    const pdf = { buffer: Buffer.from('%PDF'), originalname: 'form.pdf', mimetype: 'application/pdf' };
+    await expect(app.sendTemplate(assignee, id, form, ['J', 'A1'])).rejects.toThrow(/needs a file/);
+    await expect(
+      app.sendTemplate(assignee, id, form, ['J', 'A1'], { ...pdf, mimetype: 'image/png' }),
+    ).rejects.toThrow(/needs a file of type document/);
+    const sent = await app.sendTemplate(assignee, id, form, ['J', 'A1'], pdf);
+    expect(sent.messages.at(-1)).toMatchObject({
+      body: 'Hi J\n\nOpen: https://x.example/A1',
+      mediaType: 'document',
+      attachments: [expect.objectContaining({ name: 'form.pdf' })],
+    });
+    await messaging.tick();
+    expect(meta.uploads).toEqual(['form.pdf']);
+    expect(meta.sent.at(-1)).toMatchObject({
+      type: 'template',
+      template: {
+        components: [
+          { type: 'header', parameters: [{ type: 'document', document: { id: 'META-MEDIA-1', filename: 'form.pdf' } }] },
+          { type: 'body', parameters: [{ type: 'text', text: 'J' }] },
+          { type: 'button', sub_type: 'url', index: '1', parameters: [{ type: 'text', text: 'A1' }] },
+        ],
+      },
+    });
 
     // The field agent answers: the window reopens and free text works again.
     await inbound({ type: 'text', text: { body: 'Yes, here' } });
