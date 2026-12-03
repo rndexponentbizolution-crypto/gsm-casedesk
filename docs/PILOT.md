@@ -40,7 +40,7 @@ All of these are required.
 | Pilot field agents imported (CSV, preview first) and checked against their real WhatsApp numbers | Administrator | [ ] |
 | Staff and field agents briefed; field agents told where their messages and photos go | Pilot owner | [ ] |
 | Baseline recorded: how the current process performs on the measures below | Pilot owner | [ ] |
-| Wording settled: the automatic acknowledgement promises **3 minutes**, CaseDesk's target is **5** | Pilot owner | [ ] |
+| Staff briefed: the acknowledgement promises a call within **3 minutes**; CaseDesk alerts and reports on **5** | Pilot owner | [ ] |
 
 ## Rehearsal
 On staging, with Meta's test number (which only reaches phones listed in the Meta app), made-up customers and test documents. Staff do the work themselves; one person plays the field agent. Allow half a day.
