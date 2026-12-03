@@ -4,6 +4,7 @@
  * `live`: outbound messages go to Meta's WhatsApp Cloud API through the outbox and
  * the signed Meta webhook is the only way in.
  */
+import { emailSettings } from './email-settings';
 import { retentionSettings } from './retention';
 
 export type MessagingMode = 'simulation' | 'live';
@@ -76,6 +77,15 @@ export function validateConfig(env: NodeJS.ProcessEnv = process.env): {
     )
       warnings.push(
         `RETENTION_AUDIT_DAYS (${retention.audit}) is shorter than RETENTION_TICKET_DAYS (${retention.tickets}): kept tickets lose their history.`,
+      );
+  } catch (error) {
+    problems.push((error as Error).message);
+  }
+
+  try {
+    if (!emailSettings(env) && production)
+      warnings.push(
+        'EMAIL_ENABLED is not true: CaseDesk does not email the back office about escalations.',
       );
   } catch (error) {
     problems.push((error as Error).message);

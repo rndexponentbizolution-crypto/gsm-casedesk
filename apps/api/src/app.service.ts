@@ -20,6 +20,7 @@ import {
   MENUS,
 } from './bot';
 import { messagingMode } from './config';
+import { queueEscalationEmail } from './email';
 import {
   type Access,
   can,
@@ -76,6 +77,7 @@ const ticketInclude = {
     include: { contact: { include: { fieldAgent: true } } },
   },
   team: true,
+  emails: { orderBy: { createdAt: 'desc' }, take: 1 },
   assignments: {
     where: { active: true },
     include: { user: true },
@@ -132,6 +134,12 @@ export interface Ticket {
   acknowledgedAt: string | null;
   outcome: string | null;
   details: CaseDetails;
+  /** The latest escalation email from CaseDesk, if it sends them. */
+  escalationEmail: {
+    status: string;
+    to: string;
+    sentAt: string | null;
+  } | null;
   botState: BotState;
   firstResponseAt: string | null;
   resolvedAt: string | null;
@@ -306,6 +314,13 @@ export class AppService {
       acknowledgedAt: record.acknowledgedAt?.toISOString() ?? null,
       outcome: record.outcome,
       details: asDetails(record.details),
+      escalationEmail: record.emails[0]
+        ? {
+            status: record.emails[0].status,
+            to: record.emails[0].to,
+            sentAt: record.emails[0].sentAt?.toISOString() ?? null,
+          }
+        : null,
       botState: record.conversation.botState as BotState,
       firstResponseAt: record.firstResponseAt?.toISOString() ?? null,
       resolvedAt: record.resolvedAt?.toISOString() ?? null,
@@ -1281,12 +1296,17 @@ export class AppService {
       user,
       outcome,
     );
-    if (effect.kind === 'escalate')
+    if (effect.kind === 'escalate') {
       await this.audits.record(tx, ticket.id, user, 'TICKET_ESCALATED', {
         subject: effect.subject,
         email: GSM_BACKOFFICE_EMAIL,
       });
-    else if (status !== ticket.status)
+      await queueEscalationEmail(tx, ticket, {
+        subject: effect.subject,
+        attachments: effect.attachments,
+        dueAt: new Date(now.getTime() + effect.slaHours * 3600_000),
+      });
+    } else if (status !== ticket.status)
       await this.audits.record(
         tx,
         ticket.id,

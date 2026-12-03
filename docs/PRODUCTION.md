@@ -36,6 +36,8 @@ Optional: `KEYCLOAK_ISSUER` (if the API reaches Keycloak on a different URL than
 
 Allowlist: `UNREGISTERED_BLOCK_AFTER` (default 3 messages before an unknown number is blocked), `DEFAULT_COUNTRY_CODE` (default `260`: CSV numbers starting with 0 get it; set it empty to refuse local numbers). Alerts: `ALERT_WEBHOOK_URL` (a Slack, Mattermost or Google Chat incoming webhook) receives every alert in step 7; field agent numbers never appear in full, but staff names and ticket references do. Source maps for browser errors: build the web image with `SENTRY_ORG` and `SENTRY_PROJECT` build args and `--secret id=sentry_auth_token,env=SENTRY_AUTH_TOKEN`. Error tracking: `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, `SENTRY_TRACES_SAMPLE_RATE` (default 0, no performance tracing).
 
+Escalation email: `EMAIL_ENABLED=true`, `SMTP_USER`, `SMTP_PASSWORD`; optional `SMTP_HOST` (default Gmail), `SMTP_PORT` (default 465), `EMAIL_FROM`, `ESCALATION_EMAIL_TO` (default the GSM back office address). For Gmail: use an account made for this, turn on 2-Step Verification, create an app password, and put it in the platform's secret store. Then send yourself a test: `node dist/cli/email-test.js --to you@example.com`. When staff send an escalation response, CaseDesk emails the reference, reason, deadline, needed documents, field agent name and store, the last 4 digits of numbers, and a link. It never sends files or NRC numbers. Failed emails are retried for about 45 minutes, then shown under **Operations**. An email interrupted mid-send can arrive twice. Changing a ticket's status to Escalated by hand sends nothing.
+
 Retention, in days; unset keeps everything. The API applies them once a day (and a minute after starting):
 - `RETENTION_TICKET_DAYS`: CLOSED tickets are deleted this long after closing, with their messages, attachments and stored files, assignments and status history. Tickets with a message still in the outbox (pending, failed or unconfirmed) wait until that is settled, and the ticket holding the highest reference is kept so numbers are never reused. Each batch is recorded in the audit log by reference. A ticket's audit events are kept (they follow `RETENTION_AUDIT_DAYS`).
 - `RETENTION_DELIVERY_DAYS`: raw WhatsApp traffic, i.e. processed/ignored inbound webhook events and sent/dismissed outbox entries, which hold copies of message text. Defaults to `RETENTION_TICKET_DAYS`.
@@ -68,7 +70,7 @@ How it behaves live:
 
 ## 7. Monitoring and operations
 - **Uptime:** alert on `GET /health` (returns `"status": "degraded"` when the database is unreachable).
-- **Alerts:** set `ALERT_WEBHOOK_URL`. CaseDesk posts once about each: a ticket close to missing its SLA (last 20%, at least 2 minutes and at most 4 hours before) and one that has missed it; a ticket nobody has taken for a minute; a WhatsApp message that failed or may not have arrived; messages backing up for 5 minutes; Meta refusing or not answering CaseDesk (checked every 5 minutes), and when it recovers; an altered audit trail; a blocked number. Alerts are kept for 30 days under **Operations** whether or not chat is set up, and are retried for an hour if chat is down. CaseDesk can't report that it is itself down: keep the uptime check above.
+- **Alerts:** set `ALERT_WEBHOOK_URL`. CaseDesk posts once about each: a ticket close to missing its SLA (last 20%, at least 2 minutes and at most 4 hours before) and one that has missed it; a ticket nobody has taken for a minute; a WhatsApp message that failed or may not have arrived; messages backing up for 5 minutes; escalation emails not going out; Meta refusing or not answering CaseDesk (checked every 5 minutes), and when it recovers; an altered audit trail; a blocked number. Alerts are kept for 30 days under **Operations** whether or not chat is set up, and are retried for an hour if chat is down. CaseDesk can't report that it is itself down: keep the uptime check above.
 - **Audit integrity:** checked automatically once a day. To run it by hand: `npm run audit:verify` (container: `node dist/cli/audit-verify.js`); it exits 1 if any audit event was altered or removed. Supervisors can also call `GET /api/audit/verify`.
 - **Failed/stuck messages:** the Operations page, and the alerts above.
 - **Logs:** ship API and Keycloak logs to the log service MTN approves.
@@ -82,6 +84,7 @@ How it behaves live:
 - [ ] Secrets only in the platforms' secret stores; development values nowhere (generate fresh ones; never reuse the local `.env`)
 - [ ] Keycloak admin console reachable only from the admin network, with its own strong password
 - [ ] Data retention periods agreed and configured (`RETENTION_*` settings, previewed with `--dry-run`, plus the bucket lifecycle rule)
+- [ ] Escalation email account and content approved (staff and field agent names leave CaseDesk; a business mail account rather than a personal one)
 - [ ] Error tracking provider approved (where its data lives) and `SENTRY_DSN` / `NEXT_PUBLIC_SENTRY_DSN` set; a test error seen arriving
 - [ ] Field agent allowlist imported and checked before go-live (anyone missing will be warned and blocked after 3 messages)
 

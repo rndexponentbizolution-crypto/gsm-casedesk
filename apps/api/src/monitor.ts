@@ -111,6 +111,7 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
     const steps = [
       () => this.checkSla(now),
       () => this.checkWaiting(now),
+      () => this.checkEmail(now),
       ...(live
         ? [
             () => this.checkFailedMessages(now),
@@ -296,6 +297,39 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
         'DELIVERY',
         'An incoming WhatsApp message could not be processed. See Operations.',
       );
+  }
+
+  async checkEmail(now: Date) {
+    const failed = await this.prisma.emailOutbox.findMany({
+      where: {
+        status: 'FAILED',
+        updatedAt: { gt: new Date(now.getTime() - LOOK_BACK_MS) },
+      },
+      select: {
+        id: true,
+        updatedAt: true,
+        ticketId: true,
+        ticket: { select: { reference: true } },
+      },
+    });
+    for (const row of failed)
+      await this.raise(
+        `email:${row.id}:${row.updatedAt.getTime()}`,
+        'DELIVERY',
+        `The escalation email for ${row.ticket.reference} could not be sent. Send it by hand, or see Operations.`,
+        row.ticketId,
+      );
+    // Said before anything is given up on, e.g. when the mail account is locked out.
+    const struggling = await this.prisma.emailOutbox.count({
+      where: { status: { in: ['PENDING', 'SENDING'] }, retryCount: { gte: 3 } },
+    });
+    if (struggling)
+      await this.open(
+        'email',
+        'Escalation emails are not going out; CaseDesk keeps trying. Check the mail account.',
+      );
+    else
+      await this.close('email', 'Escalation emails are no longer held up.', now);
   }
 
   async checkBacklog(now: Date) {

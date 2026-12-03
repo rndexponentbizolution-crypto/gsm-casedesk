@@ -5,6 +5,7 @@ import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AdminController } from './admin.controller';
 import { AdminService } from './admin.service';
 import { AppController } from './app.controller';
+import { EmailController, EmailService, Mailer } from './email';
 import { KeycloakAdmin } from './keycloak-admin';
 import { AppService } from './app.service';
 import { AuditService } from './audit.service';
@@ -33,11 +34,13 @@ import { MetaClient } from './whatsapp';
       },
     ]),
   ],
-  controllers: [AppController, AdminController, MessagingController, MonitorController],
+  controllers: [AppController, AdminController, MessagingController, MonitorController, EmailController],
   providers: [
     AdminService,
     AppService,
+    EmailService,
     KeycloakAdmin,
+    Mailer,
     AuditService,
     MessagingService,
     MonitorService,

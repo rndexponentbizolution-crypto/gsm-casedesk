@@ -2,7 +2,7 @@
 
 import { CheckCircle2, Lock, RotateCcw, X } from "lucide-react";
 import Link from "next/link";
-import { useAlerts, useOperationAction, useOperations, type Alert, type InboundIssue, type OutboundIssue } from "@/lib/api";
+import { useAlerts, useEmailIssues, useOperationAction, useRetryEmail, useOperations, type Alert, type InboundIssue, type OutboundIssue } from "@/lib/api";
 import { timeAgo } from "@/lib/format";
 import { useIdentity } from "@/lib/identity";
 import { useNow } from "@/lib/use-now";
@@ -63,6 +63,7 @@ export function OperationsView() {
 
       <div className="space-y-6">
         <RecentAlerts now={now} />
+        <EmailIssues now={now} />
 
         <Card title={`Outgoing messages${data ? ` (${data.outbound.length})` : ""}`}>
           {operations.isPending ? (
@@ -93,6 +94,43 @@ export function OperationsView() {
         </Card>
       </div>
     </div>
+  );
+}
+
+function EmailIssues({ now }: { now: number | null }) {
+  const emails = useEmailIssues();
+  const retry = useRetryEmail();
+  // Nothing to show while email works (or is switched off).
+  if (!emails.isError && !emails.data?.length) return null;
+  return (
+    <Card title={`Escalation emails${emails.data ? ` (${emails.data.length})` : ""}`}>
+      {(emails.isError || retry.isError) && <ErrorNotice error={emails.error ?? retry.error} onRetry={emails.isError ? () => emails.refetch() : undefined} />}
+      <ul className="divide-y divide-slate-100">
+        {(emails.data ?? []).map((item) => (
+          <li key={item.id} className="flex flex-col gap-2 py-3 sm:flex-row sm:items-start sm:gap-4">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className={`rounded px-1.5 py-0.5 font-medium ring-1 ${OUTBOUND_STATUS[item.status]?.tone ?? ""}`}>{OUTBOUND_STATUS[item.status]?.label ?? item.status}</span>
+                <Link href={`/tickets/all?ticket=${item.ticketId}`} className="font-mono text-slate-700 underline-offset-2 hover:underline">
+                  {item.reference}
+                </Link>
+                <span className="text-slate-500">to {item.to}</span>
+                <span className="text-slate-400">
+                  · {item.attempts} attempt{item.attempts === 1 ? "" : "s"} · {now ? timeAgo(item.updatedAt, now) : ""}
+                </span>
+              </div>
+              <p className="mt-1 truncate text-sm text-slate-900">{item.subject}</p>
+              {item.error && <p className="mt-0.5 break-words text-xs text-red-700">{item.error}</p>}
+            </div>
+            {item.status === "FAILED" && (
+              <Button size="sm" onClick={() => retry.mutate(item.id)} loading={retry.isPending && retry.variables === item.id} className="shrink-0">
+                <RotateCcw size={14} aria-hidden /> Retry
+              </Button>
+            )}
+          </li>
+        ))}
+      </ul>
+    </Card>
   );
 }
 

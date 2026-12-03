@@ -40,6 +40,8 @@ const PROTECTED: Array<['get' | 'post' | 'patch', string]> = [
   ['get', '/api/me'],
   ['get', '/api/me/availability'],
   ['get', '/api/alerts'],
+  ['get', '/api/operations/email'],
+  ['post', '/api/operations/email/e1/retry'],
   ['post', '/api/me/availability'],
   ['post', '/api/staff/s1/reset-authenticator'],
   ['get', '/api/dashboard'],

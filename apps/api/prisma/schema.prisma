@@ -135,6 +135,7 @@ model Ticket {
   assignments TicketAssignment[]
   messages    Message[]
   statusHistory TicketStatusHistory[]
+  emails      EmailOutbox[]
 
   @@index([status, teamId])
   @@index([lastMessageAt])
@@ -277,6 +278,27 @@ model AuditCheckpoint {
   createdAt     DateTime @default(now())
 
   @@index([purgedThrough])
+}
+
+/// An escalation email waiting for (or done with) sending; see src/email.ts.
+/// status: PENDING -> SENDING -> SENT | FAILED (gave up)
+model EmailOutbox {
+  id            String    @id @default(uuid())
+  ticketId      String
+  ticket        Ticket    @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  to            String
+  subject       String
+  body          String
+  status        String    @default("PENDING")
+  retryCount    Int       @default(0)
+  nextAttemptAt DateTime  @default(now())
+  error         String?
+  sentAt        DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([status, nextAttemptAt])
+  @@index([ticketId])
 }
 
 /// Something people were (or are to be) told about; see src/monitor.ts. No relation to

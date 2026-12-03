@@ -411,6 +411,15 @@ export function EscalationCard({ ticket }: { ticket: Ticket }) {
           <ClipboardCopy size={13} aria-hidden /> {copied ? "Copied" : "Copy details"}
         </button>
       </div>
+      {ticket.escalationEmail && (
+        <p className={cn("mt-3 text-xs font-medium", ticket.escalationEmail.status === "SENT" ? "text-emerald-700" : ticket.escalationEmail.status === "FAILED" ? "text-red-700" : "text-slate-600")} role="status">
+          {ticket.escalationEmail.status === "SENT"
+            ? `Back office notified by email ${ticket.escalationEmail.sentAt ? new Date(ticket.escalationEmail.sentAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : ""}`
+            : ticket.escalationEmail.status === "FAILED"
+              ? "The email to the back office failed. Send it by hand with Draft email."
+              : "Emailing the back office…"}
+        </p>
+      )}
       <p className="mt-2 text-[11px] text-slate-500">Per SOP, follow-up for this case now happens by email, not WhatsApp.</p>
     </section>
   );

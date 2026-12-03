@@ -115,6 +115,8 @@ export type Ticket = {
   agent: { id: string; name: string; phone: string; region?: string | null; storeName?: string | null; shopType?: string | null };
   messages: Message[];
   audit: AuditEvent[];
+  /** The latest escalation email from CaseDesk, if it sends them. */
+  escalationEmail: { status: string; to: string; sentAt: string | null } | null;
 };
 
 export type Workload = { id: string; name: string; available: boolean; capacity?: number; activeTickets: number };
@@ -298,6 +300,27 @@ export function useOperations() {
     queryFn: () => apiFetch<Operations>("/api/operations"),
     enabled: can("operations.manage"),
     refetchInterval: 15_000,
+  });
+}
+
+export type EmailIssue = { id: string; status: string; attempts: number; error: string | null; to: string; subject: string; ticketId: string; reference: string; updatedAt: string };
+
+/** Escalation emails that failed or are being retried. */
+export function useEmailIssues() {
+  const { identity, can } = useIdentity();
+  return useQuery({
+    queryKey: ["email-issues", identity.id],
+    queryFn: () => apiFetch<EmailIssue[]>("/api/operations/email"),
+    enabled: can("operations.manage"),
+    refetchInterval: 15_000,
+  });
+}
+
+export function useRetryEmail() {
+  const invalidate = useInvalidate("email-issues", "tickets");
+  return useMutation({
+    mutationFn: (id: string) => apiFetch<{ id: string; status: string }>(`/api/operations/email/${id}/retry`, { method: "POST" }),
+    onSuccess: invalidate,
   });
 }
 
