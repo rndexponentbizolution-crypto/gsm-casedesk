@@ -1,0 +1,45 @@
+(common) {
+	{$CADDY_TLS}
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Robots-Tag "noindex, nofollow"
+		-Server
+	}
+}
+
+app.{$DOMAIN} {
+	import common
+	header {
+		X-Frame-Options DENY
+		Referrer-Policy same-origin
+	}
+	reverse_proxy web:3000
+}
+
+api.{$DOMAIN} {
+	import common
+	request_body {
+		max_size 20MB
+	}
+	reverse_proxy api:3001
+}
+
+# Sign-in pages and tokens only: no admin console, admin API, master realm or metrics.
+auth.{$DOMAIN} {
+	import common
+	@public path /realms/gsm-casedesk /realms/gsm-casedesk/* /resources/*
+	handle @public {
+		reverse_proxy keycloak:8080
+	}
+	handle {
+		respond 404
+	}
+}
+
+# Not published: reachable only by the API, for account management.
+auth.{$DOMAIN}:8443 {
+	{$CADDY_TLS}
+	reverse_proxy keycloak:8080
+}

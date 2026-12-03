@@ -52,6 +52,9 @@ Break-glass tools (`npm run staff -- ...`, or `node dist/cli/staff.js ...` in th
 ## Attachments and virus scanning
 Attachments are stored in S3-compatible storage (`S3_*`; MinIO in Compose). Leaving `S3_BUCKET` empty keeps them in memory instead (offline mode only). To scan them locally, run `docker compose --profile scan up -d clamav` and set `CLAMAV_HOST=localhost`; infected files are never stored or served.
 
+## Staging
+See [STAGING.md](STAGING.md): everything on one server, with HTTPS.
+
 ## Production
 See [PRODUCTION.md](PRODUCTION.md) for the go-live runbook.
 
