@@ -93,3 +93,7 @@ How it behaves live:
 - **WhatsApp problems:** set `SIMULATION_ENABLED=true` and redeploy to stop all sending. Messages already queued stay in the outbox and resume when live mode returns; check Operations afterwards.
 - **Bad deploy:** redeploy the previous image. Migrations only add columns, tables and indexes (and drop the audit-to-ticket foreign key), so the previous version still runs against the newer schema.
 - **Retention deleted too much:** deleted data comes back only from a database backup (point-in-time restore) and bucket versioning. Remove or raise the `RETENTION_*` settings first, so the next daily pass does not repeat it.
+
+## End-to-end tests
+
+`npm run test:e2e` (needs Docker and Chrome) builds and starts the whole platform with throwaway Postgres and Keycloak containers on its own ports, then drives it in a browser: first sign-in with an authenticator, staff and field agent setup, a PIN reset, simultaneous edits, closing and searching cases, and an authenticator reset. It reads no real settings, but it replaces `apps/web/.next` with a test build, so run `npm run build` again before starting the web app from that folder. Logs, screenshots and traces go to `e2e/.output`. CI runs it on every push.

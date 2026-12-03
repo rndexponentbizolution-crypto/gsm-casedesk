@@ -1,6 +1,6 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
-import type { ResponseEffect, StandardResponse, Ticket, TicketStatus } from "./api";
+import type { ResponseEffect, StandardResponse, Ticket, TicketStatus, TicketSummary } from "./api";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -38,7 +38,7 @@ export const withBot = (ticket: Pick<Ticket, "botState" | "status">) =>
   isOpen(ticket) && ["MENU", "OTHER_MENU", "AWAITING_PIN_DETAILS"].includes(ticket.botState);
 
 /** Ticket is waiting on us: the last message came from the field agent and the bot isn't handling it. */
-export const awaitingReply = (ticket: Ticket) => isOpen(ticket) && !withBot(ticket) && ticket.messages.at(-1)?.direction === "INBOUND";
+export const awaitingReply = (ticket: TicketSummary) => isOpen(ticket) && !withBot(ticket) && ticket.lastMessage?.direction === "INBOUND";
 
 export const BOT_STATE_LABEL: Record<string, string> = {
   MENU: "Choosing query type",

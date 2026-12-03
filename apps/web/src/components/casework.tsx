@@ -1,7 +1,7 @@
 "use client";
 
 import { AlertTriangle, Check, CheckCircle2, ClipboardCopy, Flag, Mail, PhoneCall, Timer } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useUpdateCase, type CaseDetails, type Ticket } from "@/lib/api";
 import { cn, formatDuration, isOpen, slaState } from "@/lib/format";
 import { ErrorNotice, inputClass } from "./ui";
@@ -115,16 +115,53 @@ function useCaseDetails(ticket: Ticket) {
   const [local, setLocal] = useState<CaseDetails>(ticket.details);
   // Server data wins whenever it changes (another agent, or our own save landing).
   useEffect(() => setLocal(ticket.details), [ticket.details]);
-  const save = (patch: Partial<CaseDetails>) => {
+  /** `seen` is what the user saw in the fields they changed. */
+  const save = async (patch: Partial<CaseDetails>, seen?: Partial<CaseDetails>) => {
     setLocal((current) => ({
       ...current,
       ...patch,
       validation: { ...current.validation, ...patch.validation },
       verification: { ...current.verification, ...patch.verification },
     }));
-    update.mutate({ details: patch });
+    try {
+      await update.mutateAsync({ details: patch, expected: seen && { details: seen } });
+      return true;
+    } catch {
+      // Not saved (update.error says why): show the ticket as it was, until it refreshes.
+      setLocal(ticket.details);
+      return false;
+    }
   };
   return { local, save, update };
+}
+
+/**
+ * A text field that saves on blur. A change arriving from someone else shows at once,
+ * unless this user is part-way through typing: their text stays, and a save they did
+ * not know conflicted is refused and kept in the box for them to decide.
+ */
+function useSavedText(value: string, onSave: (text: string, seen: string) => Promise<boolean>) {
+  const [text, setText] = useState(value);
+  // What the field held when the user started on it; null when nothing is unsaved.
+  const seen = useRef<string | null>(null);
+  useEffect(() => {
+    if (seen.current === null) setText(value);
+  }, [value]);
+  return {
+    text,
+    setText,
+    onFocus: () => {
+      seen.current = value;
+    },
+    onBlur: async () => {
+      const before = seen.current ?? value;
+      const next = text.trim();
+      if (next === before || next === value) {
+        seen.current = null;
+        setText(value);
+      } else if (await onSave(next, before)) seen.current = null;
+    },
+  };
 }
 
 function Checklist({
@@ -194,8 +231,9 @@ export function PinResetWorkspace({
   const overThreshold = typeof balance === "number" && balance > THRESHOLD;
   const balanceOk = typeof balance === "number" && balance <= THRESHOLD;
   const readyToCall = validated && verified && balanceOk;
-  const [balanceText, setBalanceText] = useState(balance === null || balance === undefined ? "" : String(balance));
-  useEffect(() => setBalanceText(balance === null || balance === undefined ? "" : String(balance)), [balance]);
+  const balanceField = useSavedText(balance === null || balance === undefined ? "" : String(balance), (text, seen) =>
+    save({ balanceZmw: text === "" ? null : Number(text) }, { balanceZmw: seen === "" ? null : Number(seen) }),
+  );
 
   return (
     <div className="space-y-5">
@@ -231,13 +269,11 @@ export function PinResetWorkspace({
               <input
                 id="balance"
                 inputMode="decimal"
-                value={balanceText}
+                value={balanceField.text}
                 disabled={disabled}
-                onChange={(event) => setBalanceText(event.target.value.replace(/[^\d.]/g, ""))}
-                onBlur={() => {
-                  const next = balanceText === "" ? null : Number(balanceText);
-                  if (next !== (balance ?? null)) save({ balanceZmw: next });
-                }}
+                onChange={(event) => balanceField.setText(event.target.value.replace(/[^\d.]/g, ""))}
+                onFocus={balanceField.onFocus}
+                onBlur={balanceField.onBlur}
                 placeholder="From ECW"
                 className={cn(inputClass, "py-1.5 tabular-nums", overThreshold && "border-red-300 bg-red-50")}
               />
@@ -309,7 +345,7 @@ export function LogFields({ ticket, canAct }: { ticket: Ticket; canAct: boolean 
           placeholder={field.fallback ?? "—"}
           disabled={!canAct}
           wide={field.key === "locationName"}
-          onSave={(value) => save({ [field.key]: value })}
+          onSave={(value, seen) => save({ [field.key]: value }, { [field.key]: seen })}
         />
       ))}
       {update.error && (
@@ -321,9 +357,8 @@ export function LogFields({ ticket, canAct }: { ticket: Ticket; canAct: boolean 
   );
 }
 
-function LogField({ label, value, placeholder, disabled, wide, onSave }: { label: string; value: string; placeholder: string; disabled: boolean; wide?: boolean; onSave: (value: string) => void }) {
-  const [text, setText] = useState(value);
-  useEffect(() => setText(value), [value]);
+function LogField({ label, value, placeholder, disabled, wide, onSave }: { label: string; value: string; placeholder: string; disabled: boolean; wide?: boolean; onSave: (value: string, seen: string) => Promise<boolean> }) {
+  const { text, setText, onFocus, onBlur } = useSavedText(value, onSave);
   return (
     <label className={cn("block", wide && "col-span-2")}>
       <span className="text-[11px] text-slate-500">{label}</span>
@@ -332,7 +367,8 @@ function LogField({ label, value, placeholder, disabled, wide, onSave }: { label
         disabled={disabled}
         placeholder={placeholder}
         onChange={(event) => setText(event.target.value)}
-        onBlur={() => text.trim() !== value && onSave(text.trim())}
+        onFocus={onFocus}
+        onBlur={onBlur}
         onKeyDown={(event) => event.key === "Enter" && (event.target as HTMLInputElement).blur()}
         className={cn(inputClass, "mt-0.5 px-2 py-1.5 text-[13px]")}
       />

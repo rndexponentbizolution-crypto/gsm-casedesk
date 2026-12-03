@@ -10,13 +10,14 @@ import {
   useResetAuthenticator, useResetPassword,
   useSaveFieldAgent,
   useStaff,
+  useFieldAgentActivity,
   useTickets,
   useUpdateStaff,
   type FieldAgentInput,
   type PermissionCatalog,
   type StaffMember,
 } from "@/lib/api";
-import { awaitingReply, cn, isOpen, listTime } from "@/lib/format";
+import { awaitingReply, cn, listTime } from "@/lib/format";
 import { ROLE_TITLE, useIdentity, type Permission, type Role } from "@/lib/identity";
 import { AllowlistImport, UnregisteredNumbers } from "../allowlist";
 import { Meter } from "../charts";
@@ -55,6 +56,7 @@ export function FieldAgentsView() {
   const { can } = useIdentity();
   const agents = useFieldAgents();
   const tickets = useTickets();
+  const activity = useFieldAgentActivity();
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<(FieldAgentInput & { id?: string }) | null>(null);
   const [importing, setImporting] = useState(false);
@@ -66,10 +68,10 @@ export function FieldAgentsView() {
       .filter((agent) => !needle || `${agent.name} ${agent.phone} ${agent.region ?? ""} ${agent.employeeId ?? ""} ${agent.storeName ?? ""}`.toLowerCase().includes(needle))
       .map((agent) => {
         const theirs = (tickets.data ?? []).filter((ticket) => ticket.agent.phone === agent.phone);
-        const last = theirs.map((ticket) => ticket.lastMessageAt).sort().at(-1);
-        return { agent, total: theirs.length, open: theirs.filter(isOpen).length, waiting: theirs.filter(awaitingReply).length, last };
+        const row = activity.data?.find((item) => item.agentId === agent.id);
+        return { agent, total: row?.total ?? 0, open: theirs.length, waiting: theirs.filter(awaitingReply).length, last: row?.last };
       });
-  }, [agents.data, tickets.data, query]);
+  }, [agents.data, tickets.data, activity.data, query]);
 
   return (
     <div className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8">

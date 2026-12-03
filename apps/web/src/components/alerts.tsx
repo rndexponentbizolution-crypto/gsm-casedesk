@@ -3,7 +3,7 @@
 import { Siren, X } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { useTickets, type Ticket } from "@/lib/api";
+import { useTickets, type TicketSummary } from "@/lib/api";
 import { awaitingReply, isOpen, slaState } from "@/lib/format";
 import { useIdentity } from "@/lib/identity";
 import { useNow } from "@/lib/use-now";
@@ -32,7 +32,7 @@ export function NewTicketAlerts() {
 
   useEffect(() => {
     if (!tickets.data) return;
-    const relevant = (ticket: Ticket) =>
+    const relevant = (ticket: TicketSummary) =>
       ticket.queryType === "PIN_RESET" && isOpen(ticket) && ticket.botState === "WITH_AGENT" && (isSupervisor || ticket.assignedUserId === identity.id);
     const current = tickets.data.filter(relevant);
     if (seen.current === null) {

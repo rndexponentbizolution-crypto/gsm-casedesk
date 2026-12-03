@@ -39,12 +39,16 @@ import {
   useReply,
   useResponses,
   useSendMedia,
+  useClosedTickets,
+  useTicket,
   useTickets,
   useUpdateCase,
   type Attachment,
   type Message,
   type StandardResponse,
   type Ticket,
+  type TicketSummary,
+  ApiError,
   type TicketStatus,
 } from "@/lib/api";
 import {
@@ -102,8 +106,8 @@ function useNames() {
 }
 
 /** Open work sorted by SLA urgency (soonest due first), then most recent activity. */
-function byUrgency(a: Ticket, b: Ticket) {
-  const due = (ticket: Ticket) => (ticket.slaDueAt && isOpen(ticket) ? new Date(ticket.slaDueAt).getTime() : Infinity);
+function byUrgency(a: TicketSummary, b: TicketSummary) {
+  const due = (ticket: TicketSummary) => (ticket.slaDueAt && isOpen(ticket) ? new Date(ticket.slaDueAt).getTime() : Infinity);
   return due(a) - due(b) || b.lastMessageAt.localeCompare(a.lastMessageAt);
 }
 
@@ -121,6 +125,17 @@ export function InboxPage({ view }: { view: InboxView }) {
   const [showDetails, setShowDetails] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
 
+  // Closed tickets are searched on the server, once typing pauses.
+  const [search, setSearch] = useState("");
+  useEffect(() => {
+    const id = window.setTimeout(() => setSearch(query.trim()), 300);
+    return () => window.clearTimeout(id);
+  }, [query]);
+  const wantsClosed = view !== "escalated" && (filter === "closed" || filter === "all");
+  const closed = useClosedTickets({ q: search, type: typeFilter, mine: view === "mine" }, wantsClosed);
+  const closedTotal = wantsClosed ? closed.data?.pages[0]?.total : undefined;
+  const closedTickets = useMemo(() => (wantsClosed ? (closed.data?.pages.flatMap((page) => page.items) ?? []) : []), [wantsClosed, closed.data]);
+
   // Details sit beside the chat on wide screens; elsewhere they're an overlay opened on demand.
   useEffect(() => {
     setShowDetails(window.matchMedia("(min-width: 1280px)").matches);
@@ -133,7 +148,7 @@ export function InboxPage({ view }: { view: InboxView }) {
     return all;
   }, [tickets.data, view, identity.id]);
 
-  const matchesFilter = (ticket: Ticket, value: Filter) => {
+  const matchesFilter = (ticket: TicketSummary, value: Filter) => {
     if (value === "open") return isOpen(ticket) && !withBot(ticket);
     if (value === "needs-reply") return awaitingReply(ticket);
     if (value === "bot") return withBot(ticket);
@@ -143,7 +158,7 @@ export function InboxPage({ view }: { view: InboxView }) {
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return scoped
+    const open = scoped
       .filter((ticket) => matchesFilter(ticket, filter))
       .filter((ticket) => !typeFilter || ticket.queryType === typeFilter)
       .filter(
@@ -152,32 +167,38 @@ export function InboxPage({ view }: { view: InboxView }) {
           `${ticket.reference} ${ticket.agent.name} ${ticket.agent.phone} ${ticket.agent.storeName ?? ""} ${ticket.details.msisdn ?? ""} ${ticket.subject} ${ticket.region} ${ticket.queryTypeLabel ?? ""}`
             .toLowerCase()
             .includes(needle),
-      )
-      .sort(filter === "closed" || filter === "all" ? (a, b) => b.lastMessageAt.localeCompare(a.lastMessageAt) : byUrgency);
+      );
+    if (filter !== "closed" && filter !== "all") return open.sort(byUrgency);
+    // A ticket that has just changed can be in both lists for a moment.
+    const listed = new Set(open.map((ticket) => ticket.id));
+    return [...open, ...closedTickets.filter((ticket) => !listed.has(ticket.id))].sort((a, b) => b.lastMessageAt.localeCompare(a.lastMessageAt));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- matchesFilter is pure
-  }, [scoped, filter, typeFilter, query]);
+  }, [scoped, closedTickets, filter, typeFilter, query]);
 
-  // A link such as /tickets/all?ticket=<id> (e.g. from Operations) opens that ticket
-  // once the list has loaded, whatever the current filter.
+  // A link such as /tickets/all?ticket=<id> (e.g. from Operations) opens that ticket,
+  // whatever the current filter.
   const requested = useRef<string | null>(null);
   useEffect(() => {
     requested.current = new URLSearchParams(window.location.search).get("ticket");
     if (requested.current) setFilter("all");
   }, []);
 
+  const detail = useTicket(selectedId);
+  const refused = detail.error instanceof ApiError && detail.error.status >= 400 && detail.error.status < 500;
   // On wide screens, keep a ticket open; on narrow screens the list is the starting point.
   useEffect(() => {
-    if (requested.current && scoped.some((ticket) => ticket.id === requested.current)) {
+    if (requested.current) {
       setSelectedId(requested.current);
       requested.current = null;
       return;
     }
-    if (selectedId && scoped.some((ticket) => ticket.id === selectedId)) return;
+    // Stay on the chosen ticket, even once it leaves the list, until it can't be read.
+    if (selectedId && !refused) return;
     const wide = window.matchMedia("(min-width: 1024px)").matches;
-    setSelectedId(wide ? filtered[0]?.id ?? null : null);
-  }, [filtered, scoped, selectedId]);
+    setSelectedId(wide ? (filtered.find((ticket) => ticket.id !== selectedId)?.id ?? null) : null);
+  }, [filtered, refused, selectedId]);
 
-  const selected = scoped.find((ticket) => ticket.id === selectedId) ?? null;
+  const selected = refused ? null : (detail.data ?? null);
   const responseById = useMemo(() => new Map((responses.data ?? []).map((response) => [response.id, response])), [responses.data]);
 
   const loadResponse = (responseId: string) => {
@@ -190,13 +211,13 @@ export function InboxPage({ view }: { view: InboxView }) {
     <div className="flex h-[calc(100dvh-3.5rem)] min-h-0">
       {/* ---------- list ---------- */}
       <section
-        className={cn("flex w-full min-w-0 flex-col border-r border-slate-200 bg-white lg:w-[380px] lg:shrink-0", selected && "hidden lg:flex")}
+        className={cn("flex w-full min-w-0 flex-col border-r border-slate-200 bg-white lg:w-[380px] lg:shrink-0", selectedId && "hidden lg:flex")}
         aria-label="Tickets"
       >
         <div className="space-y-3 border-b border-slate-200 px-4 pb-3 pt-4">
           <div className="flex items-center justify-between">
             <h1 className="text-lg font-semibold text-slate-950">{VIEW_TITLE[view]}</h1>
-            <span className="text-xs text-slate-400">{tickets.isFetching ? "Updating…" : `${filtered.length} shown`}</span>
+            <span className="text-xs text-slate-400">{tickets.isFetching ? "Updating…" : `${filtered.length} shown${closedTotal !== undefined && closedTickets.length < closedTotal ? ` of ${closedTotal + filtered.length - closedTickets.length}` : ""}`}</span>
           </div>
           <div className="flex gap-2">
             <div className="relative flex-1">
@@ -230,7 +251,10 @@ export function InboxPage({ view }: { view: InboxView }) {
           </div>
           <div className="no-scrollbar flex gap-1 overflow-x-auto" role="tablist" aria-label="Filter tickets">
             {FILTERS.filter((item) => isSupervisor || !item.supervisorOnly).map((item) => {
-              const count = scoped.filter((ticket) => matchesFilter(ticket, item.id)).length;
+              const open = scoped.filter((ticket) => matchesFilter(ticket, item.id)).length;
+              // Closed tickets are only counted once they have been asked for.
+              const needsClosed = view !== "escalated" && (item.id === "closed" || item.id === "all");
+              const count = needsClosed ? (closedTotal === undefined ? null : open + closedTotal) : open;
               return (
                 <button
                   key={item.id}
@@ -243,7 +267,7 @@ export function InboxPage({ view }: { view: InboxView }) {
                   )}
                 >
                   {item.label}
-                  <span className={cn("tabular-nums", filter === item.id ? "text-slate-300" : "text-slate-400")}>{count}</span>
+                  {count !== null && <span className={cn("tabular-nums", filter === item.id ? "text-slate-300" : "text-slate-400")}>{count}</span>}
                 </button>
               );
             })}
@@ -251,14 +275,18 @@ export function InboxPage({ view }: { view: InboxView }) {
         </div>
 
         <div className="scrollbar-thin flex-1 overflow-y-auto">
-          {tickets.isPending ? (
+          {tickets.isPending || (wantsClosed && closed.isPending) ? (
             <ListSkeleton />
           ) : tickets.isError ? (
             <div className="p-4">
               <ErrorNotice error={tickets.error} onRetry={() => tickets.refetch()} />
             </div>
+          ) : wantsClosed && closed.isError && !closed.data ? (
+            <div className="p-4">
+              <ErrorNotice error={closed.error} onRetry={() => closed.refetch()} />
+            </div>
           ) : filtered.length === 0 ? (
-            <ListEmpty view={view} isSupervisor={isSupervisor} hasAny={scoped.length > 0} />
+            <ListEmpty view={view} isSupervisor={isSupervisor} hasAny={scoped.length > 0 || Boolean(query || typeFilter)} />
           ) : (
             <ul>
               {filtered.map((ticket) => (
@@ -266,6 +294,14 @@ export function InboxPage({ view }: { view: InboxView }) {
                   <TicketRow ticket={ticket} active={ticket.id === selectedId} onSelect={() => setSelectedId(ticket.id)} now={now} showAssignee={view !== "mine"} />
                 </li>
               ))}
+              {wantsClosed && closed.hasNextPage && (
+                <li className="p-3 text-center">
+                  <Button size="sm" onClick={() => void closed.fetchNextPage()} loading={closed.isFetchingNextPage}>
+                    Show older tickets
+                  </Button>
+                  {closed.isFetchNextPageError && <p className="mt-2 text-xs text-red-700">Could not load more. Try again.</p>}
+                </li>
+              )}
             </ul>
           )}
         </div>
@@ -286,16 +322,29 @@ export function InboxPage({ view }: { view: InboxView }) {
             showDetails={showDetails}
             onToggleDetails={() => setShowDetails((value) => !value)}
           />
-          {showDetails && <Details ticket={selected} now={now} onClose={() => setShowDetails(false)} onUseResponse={loadResponse} />}
+          {showDetails && <Details key={`details-${selected.id}`} ticket={selected} now={now} onClose={() => setShowDetails(false)} onUseResponse={loadResponse} />}
         </>
+      ) : selectedId && detail.isError && !refused ? (
+        <div className="flex-1 space-y-3 p-4">
+          <Button size="sm" onClick={() => setSelectedId(null)} className="lg:hidden">
+            <ArrowLeft size={14} aria-hidden /> Back to list
+          </Button>
+          <ErrorNotice error={detail.error} onRetry={() => detail.refetch()} />
+        </div>
+      ) : selectedId ? (
+        <div className="flex-1 space-y-4 p-6" aria-busy="true" aria-label="Loading ticket">
+          <Skeleton className="h-10 w-1/2" />
+          <Skeleton className="h-16 w-2/3" />
+          <Skeleton className="ml-auto h-16 w-2/3" />
+        </div>
       ) : tickets.isPending ? (
         <div className="hidden flex-1 lg:block" aria-busy="true" />
       ) : (
         <div className="hidden flex-1 items-center justify-center lg:flex">
           <EmptyState
             icon={<InboxIcon size={20} />}
-            title={scoped.length ? "Select a ticket" : "No conversations yet"}
-            description={scoped.length ? "Choose a conversation from the list to read and reply." : "Messages from registered field agents will appear here once WhatsApp is connected."}
+            title={filtered.length ? "Select a ticket" : "No conversations yet"}
+            description={filtered.length ? "Choose a conversation from the list to read and reply." : "Messages from registered field agents will appear here once WhatsApp is connected."}
           />
         </div>
       )}
@@ -344,7 +393,7 @@ function ListEmpty({ view, isSupervisor, hasAny }: { view: InboxView; isSupervis
   );
 }
 
-export function SlaBadge({ ticket, now }: { ticket: Ticket; now: number }) {
+export function SlaBadge({ ticket, now }: { ticket: Pick<Ticket, "slaDueAt" | "status" | "createdAt">; now: number }) {
   const sla = slaState(ticket, now);
   if (sla.level === "none") return null;
   return (
@@ -362,8 +411,8 @@ export function SlaBadge({ ticket, now }: { ticket: Ticket; now: number }) {
   );
 }
 
-function TicketRow({ ticket, active, onSelect, now, showAssignee }: { ticket: Ticket; active: boolean; onSelect: () => void; now: number; showAssignee: boolean }) {
-  const last = ticket.messages.at(-1);
+function TicketRow({ ticket, active, onSelect, now, showAssignee }: { ticket: TicketSummary; active: boolean; onSelect: () => void; now: number; showAssignee: boolean }) {
+  const last = ticket.lastMessage;
   const waiting = awaitingReply(ticket);
   const bot = withBot(ticket);
   return (
@@ -504,7 +553,7 @@ function Conversation({
     if (!body || reply.isPending) return;
     const sent = draft;
     setDraft({ text: "" }); // clear immediately; the pending bubble shows until the API confirms
-    reply.mutate({ text: body, templateId: draft.templateId }, { onError: () => setDraft(sent) });
+    reply.mutate({ text: body, templateId: draft.templateId, expectedStatus: draft.templateId ? ticket.status : undefined }, { onError: () => setDraft(sent) });
   };
 
   /** Sends a file; any typed text goes with it as the caption. */
@@ -614,7 +663,7 @@ function Conversation({
               {STATUS_LABEL[ticket.status]}
               {ticket.outcome ? `: ${ticket.outcome}` : ""}.
             </span>
-            <Button size="sm" onClick={() => changeStatus.mutate("IN_PROGRESS")} loading={changeStatus.isPending}>
+            <Button size="sm" onClick={() => changeStatus.mutate({ status: "IN_PROGRESS", from: ticket.status })} loading={changeStatus.isPending}>
               Reopen case
             </Button>
           </div>
@@ -881,7 +930,6 @@ function DeliveryState({ state }: { state: string }) {
 function Details({ ticket, now, onClose, onUseResponse }: { ticket: Ticket; now: number; onClose: () => void; onUseResponse: (responseId: string) => void }) {
   const { identity, isSupervisor, can } = useIdentity();
   const dashboard = useDashboard();
-  const tickets = useTickets();
   const queryTypes = useQueryTypes();
   const names = useNames();
   const changeStatus = useChangeStatus(ticket.id);
@@ -889,7 +937,6 @@ function Details({ ticket, now, onClose, onUseResponse }: { ticket: Ticket; now:
   const updateCase = useUpdateCase(ticket.id);
   const canAct = can("tickets.reply") && (isSupervisor || ticket.assignedUserId === identity.id);
   const transitions = STATUS_TRANSITIONS[ticket.status];
-  const agentTickets = (tickets.data ?? []).filter((item) => item.agent.phone === ticket.agent.phone);
   const firstResponse = ticket.firstResponseAt ? new Date(ticket.firstResponseAt).getTime() - new Date(ticket.createdAt).getTime() : null;
   const staff = dashboard.data?.workload ?? [];
   const pinReset = ticket.queryType === "PIN_RESET";
@@ -931,7 +978,7 @@ function Details({ ticket, now, onClose, onUseResponse }: { ticket: Ticket; now:
                 id="query-type"
                 value={ticket.queryType ?? ""}
                 disabled={updateCase.isPending}
-                onChange={(event) => event.target.value && updateCase.mutate({ queryType: event.target.value })}
+                onChange={(event) => event.target.value && updateCase.mutate({ queryType: event.target.value, expected: { queryType: ticket.queryType } })}
                 className={cn(inputClass, "mt-1 px-2 py-1 text-xs")}
               >
                 <option value="">Not set</option>
@@ -979,7 +1026,7 @@ function Details({ ticket, now, onClose, onUseResponse }: { ticket: Ticket; now:
                 aria-label="Reassign ticket"
                 value=""
                 disabled={reassign.isPending}
-                onChange={(event) => event.target.value && reassign.mutate(event.target.value)}
+                onChange={(event) => event.target.value && reassign.mutate({ userId: event.target.value, from: ticket.assignedUserId })}
                 className={cn(inputClass, "py-1.5 text-xs")}
               >
                 <option value="">{ticket.assignedUserId ? "Reassign to…" : "Assign to…"}</option>
@@ -1010,7 +1057,7 @@ function Details({ ticket, now, onClose, onUseResponse }: { ticket: Ticket; now:
                 <button
                   key={status}
                   disabled={changeStatus.isPending}
-                  onClick={() => changeStatus.mutate(status as TicketStatus)}
+                  onClick={() => changeStatus.mutate({ status: status as TicketStatus, from: ticket.status })}
                   className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
                 >
                   {STATUS_LABEL[status]}
@@ -1056,7 +1103,7 @@ function Details({ ticket, now, onClose, onUseResponse }: { ticket: Ticket; now:
             )}
           </dl>
           <p className="mt-3 border-t border-slate-100 pt-3 text-xs text-slate-500">
-            {agentTickets.length} ticket{agentTickets.length === 1 ? "" : "s"} · {agentTickets.filter(isOpen).length} open
+            {ticket.agentTickets ? `${ticket.agentTickets.total} ticket${ticket.agentTickets.total === 1 ? "" : "s"} · ${ticket.agentTickets.open} open` : "…"}
           </p>
         </section>
 
