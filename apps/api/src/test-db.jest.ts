@@ -37,10 +37,20 @@ export default async function globalSetup() {
 
   const admin = new URL(url);
   admin.pathname = '/postgres';
-  const prisma = new PrismaClient({ datasources: { db: { url: admin.toString() } } });
+  const prisma = new PrismaClient({
+    datasources: { db: { url: admin.toString() } },
+  });
   try {
-    const exists = await prisma.$queryRaw<unknown[]>`SELECT 1 FROM pg_database WHERE datname = ${name}`;
-    if (!exists.length) await prisma.$executeRawUnsafe(`CREATE DATABASE "${name.replace(/"/g, '')}"`);
+    const exists = await prisma.$queryRaw<
+      unknown[]
+    >`SELECT 1 FROM pg_database WHERE datname = ${name}`;
+    const quoted = `"${name.replace(/"/g, '')}"`;
+    if (!exists.length)
+      await prisma.$executeRawUnsafe(`CREATE DATABASE ${quoted}`);
+    // Deliberately not UTC, so raw SQL comparing now() with Prisma's UTC columns fails here.
+    await prisma.$executeRawUnsafe(
+      `ALTER DATABASE ${quoted} SET timezone TO 'Africa/Lusaka'`,
+    );
   } finally {
     await prisma.$disconnect();
   }

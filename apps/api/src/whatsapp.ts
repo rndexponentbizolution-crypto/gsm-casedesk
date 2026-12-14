@@ -50,7 +50,7 @@ export interface StatusUpdate {
   error?: string;
 }
 
-type Obj = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+type Obj = Record<string, any>;
 
 /** Pulls messages and delivery statuses for our phone number out of a webhook body. */
 export function parseWebhook(
@@ -60,7 +60,8 @@ export function parseWebhook(
   const messages: InboundMessage[] = [];
   const statuses: StatusUpdate[] = [];
   const body = (payload ?? {}) as Obj;
-  if (body.object !== 'whatsapp_business_account') return { messages, statuses };
+  if (body.object !== 'whatsapp_business_account')
+    return { messages, statuses };
   for (const entry of asArray(body.entry)) {
     for (const change of asArray(entry?.changes)) {
       const value = (change?.value ?? {}) as Obj;
@@ -71,7 +72,10 @@ export function parseWebhook(
       )
         continue;
       for (const message of asArray(value.messages)) {
-        if (typeof message?.id !== 'string' || typeof message?.from !== 'string')
+        if (
+          typeof message?.id !== 'string' ||
+          typeof message?.from !== 'string'
+        )
           continue;
         const parsed: InboundMessage = {
           id: message.id,
@@ -82,7 +86,8 @@ export function parseWebhook(
         if (message.type === 'button') parsed.text = message.button?.text;
         if (message.type === 'interactive') {
           const reply =
-            message.interactive?.list_reply ?? message.interactive?.button_reply;
+            message.interactive?.list_reply ??
+            message.interactive?.button_reply;
           parsed.replyId = reply?.id;
           parsed.text = reply?.title;
         }
@@ -123,6 +128,15 @@ const asArray = (value: unknown): Obj[] =>
 
 // ---------- outbound ----------
 
+export type HeaderMedia = 'image' | 'video' | 'document';
+
+export interface HeaderFile {
+  mediaType: HeaderMedia;
+  storageKey: string;
+  mimeType: string;
+  filename: string;
+}
+
 export type OutboundPayload =
   | { kind: 'text'; to: string; body: string; interactive?: InteractiveList }
   | {
@@ -133,6 +147,12 @@ export type OutboundPayload =
       /** Body variables in template order; `key` is the placeholder name or number. */
       params: Array<{ key: string; value: string }>;
       named: boolean;
+      /** The text header's variable, if it has one. */
+      header?: { key: string; value: string };
+      /** Link-button variables, by the button's position in the template. */
+      buttons?: Array<{ index: number; value: string }>;
+      /** The file for an image, video or document header. */
+      headerFile?: HeaderFile;
     }
   | {
       kind: 'media';
@@ -155,14 +175,19 @@ export class MetaError extends Error {
   }
   get permanent() {
     // 429 and Meta's throttling codes are worth retrying; other 4xx are not.
-    if (this.status === 429 || [4, 80007, 130429, 131048, 131056].includes(this.code ?? -1))
+    if (
+      this.status === 429 ||
+      [4, 80007, 130429, 131048, 131056].includes(this.code ?? -1)
+    )
       return false;
     return this.status >= 400 && this.status < 500;
   }
 }
 
 /** Builds the Graph API message body for text and interactive-list messages. */
-export function textMessage(payload: Extract<OutboundPayload, { kind: 'text' }>) {
+export function textMessage(
+  payload: Extract<OutboundPayload, { kind: 'text' }>,
+) {
   const to = payload.to.replace(/\D/g, '');
   const options = payload.interactive?.options ?? [];
   if (payload.interactive?.type === 'list' && options.length) {
@@ -200,6 +225,19 @@ export function textMessage(payload: Extract<OutboundPayload, { kind: 'text' }>)
 
 // ---------- message templates ----------
 
+/** One value a template needs. Values are sent in the order of `fields`. */
+export interface TemplateField {
+  part: 'header' | 'body' | 'button';
+  /** The placeholder: "1", "2"... or a name. */
+  key: string;
+  /** What staff see beside the input. */
+  label: string;
+  /** For a link button: its position, caption and URL (with the placeholder). */
+  index?: number;
+  text?: string;
+  url?: string;
+}
+
 /**
  * An approved WhatsApp message template, the only kind of message Meta accepts
  * more than 24 hours after the field agent last wrote.
@@ -211,8 +249,10 @@ export interface WhatsAppTemplate {
   header: string | null;
   body: string;
   footer: string | null;
-  /** Body placeholders in the order they first appear: "1", "2"... or names. */
-  params: string[];
+  /** Set when the template's header is a file, supplied each time it is sent. */
+  headerMedia: HeaderMedia | null;
+  /** Everything to fill in: header, body (by first appearance), then link buttons. */
+  fields: TemplateField[];
   named: boolean;
   /** False when the template needs something CaseDesk can't supply yet. */
   sendable: boolean;
@@ -237,20 +277,34 @@ export function parseTemplates(data: unknown): WhatsAppTemplate[] {
     const body = find('BODY');
     const footer = find('FOOTER');
     const problems: string[] = [];
-    if (header && header.format !== 'TEXT')
-      problems.push(`${String(header.format).toLowerCase()} header`);
-    if (
-      header?.format === 'TEXT' &&
-      placeholders(String(header.text ?? '')).length
-    )
-      problems.push('header variable');
-    for (const button of asArray(find('BUTTONS')?.buttons)) {
-      if (
-        button?.type === 'URL' &&
-        placeholders(String(button.url ?? '')).length
+    const fields: TemplateField[] = [];
+    const format = String(header?.format ?? '').toLowerCase();
+    const headerMedia = ['image', 'video', 'document'].includes(format)
+      ? (format as HeaderMedia)
+      : null;
+    if (header && format !== 'text' && !headerMedia)
+      problems.push(`${format} header`);
+    if (format === 'text')
+      for (const key of placeholders(String(header?.text ?? '')))
+        fields.push({ part: 'header', key, label: `Header {{${key}}}` });
+    for (const key of placeholders(String(body?.text ?? '')))
+      fields.push({ part: 'body', key, label: `{{${key}}}` });
+    for (const [index, button] of asArray(find('BUTTONS')?.buttons).entries()) {
+      const url = String(button?.url ?? '');
+      if (button?.type === 'URL') {
+        const caption = String(button.text ?? 'link');
+        for (const key of placeholders(url))
+          fields.push({
+            part: 'button',
+            key,
+            label: `"${caption}" link {{${key}}}`,
+            index,
+            text: caption,
+            url,
+          });
+      } else if (
+        !['QUICK_REPLY', 'PHONE_NUMBER'].includes(button?.type as string)
       )
-        problems.push('link button variable');
-      else if (!['QUICK_REPLY', 'PHONE_NUMBER', 'URL'].includes(button?.type))
         problems.push(
           `${String(button?.type).toLowerCase().replace(/_/g, ' ')} button`,
         );
@@ -264,7 +318,8 @@ export function parseTemplates(data: unknown): WhatsAppTemplate[] {
       header: header?.format === 'TEXT' ? String(header.text ?? '') : null,
       body: text,
       footer: typeof footer?.text === 'string' ? footer.text : null,
-      params: placeholders(text),
+      headerMedia,
+      fields,
       named: item.parameter_format === 'NAMED',
       sendable: problems.length === 0,
       reason: problems.length
@@ -280,20 +335,85 @@ export function parseTemplates(data: unknown): WhatsAppTemplate[] {
 
 /** The text the field agent will see, for the conversation record. */
 export function renderTemplate(template: WhatsAppTemplate, values: string[]) {
-  const fill = (text: string) =>
+  const fill = (text: string, part: TemplateField['part'], button?: number) =>
     text.replace(PLACEHOLDER, (whole, key: string) => {
-      const index = template.params.indexOf(key);
+      const index = template.fields.findIndex(
+        (field) =>
+          field.part === part && field.key === key && field.index === button,
+      );
       return index >= 0 ? (values[index] ?? whole) : whole;
     });
-  return [template.header, fill(template.body), template.footer]
+  const links = template.fields
+    .filter((field) => field.part === 'button')
+    .map((f) => `${f.text}: ${fill(f.url ?? '', 'button', f.index)}`);
+  return [
+    template.header && fill(template.header, 'header'),
+    fill(template.body, 'body'),
+    template.footer,
+    ...links,
+  ]
     .filter((part) => part)
     .join('\n\n');
 }
 
-/** Builds the Graph API body for a template message. */
+/** The outbox payload fields that carry a template's values. */
+export function templateValues(template: WhatsAppTemplate, values: string[]) {
+  const filled = template.fields.map((field, i) => ({
+    ...field,
+    value: values[i],
+  }));
+  const header = filled.find((field) => field.part === 'header');
+  return {
+    params: filled
+      .filter((field) => field.part === 'body')
+      .map(({ key, value }) => ({ key, value })),
+    header: header && { key: header.key, value: header.value },
+    buttons: filled
+      .filter((field) => field.part === 'button')
+      .map(({ index, value }) => ({ index: index ?? 0, value })),
+  };
+}
+
+/**
+ * Builds the Graph API body for a template message. `mediaId` is the uploaded
+ * header file, for templates that have one.
+ */
 export function templateMessage(
   payload: Extract<OutboundPayload, { kind: 'template' }>,
+  mediaId?: string,
 ) {
+  const text = (param: { key: string; value: string }) => ({
+    type: 'text',
+    ...(payload.named ? { parameter_name: param.key } : {}),
+    text: param.value,
+  });
+  const components: Obj[] = [];
+  if (payload.headerFile && mediaId) {
+    const { mediaType, filename } = payload.headerFile;
+    components.push({
+      type: 'header',
+      parameters: [
+        {
+          type: mediaType,
+          [mediaType]: {
+            id: mediaId,
+            ...(mediaType === 'document' ? { filename } : {}),
+          },
+        },
+      ],
+    });
+  } else if (payload.header)
+    components.push({ type: 'header', parameters: [text(payload.header)] });
+  if (payload.params.length)
+    components.push({ type: 'body', parameters: payload.params.map(text) });
+  for (const button of payload.buttons ?? [])
+    components.push({
+      type: 'button',
+      sub_type: 'url',
+      index: String(button.index),
+      // Link variables are always positional, even in named templates.
+      parameters: [{ type: 'text', text: button.value }],
+    });
   return {
     messaging_product: 'whatsapp',
     recipient_type: 'individual',
@@ -302,20 +422,7 @@ export function templateMessage(
     template: {
       name: payload.name,
       language: { code: payload.language },
-      ...(payload.params.length
-        ? {
-            components: [
-              {
-                type: 'body',
-                parameters: payload.params.map((param) => ({
-                  type: 'text',
-                  ...(payload.named ? { parameter_name: param.key } : {}),
-                  text: param.value,
-                })),
-              },
-            ],
-          }
-        : {}),
+      ...(components.length ? { components } : {}),
     },
   };
 }
@@ -364,6 +471,11 @@ export class MetaClient {
     return body;
   }
 
+  /** Throws if Meta can't be reached or refuses our token or phone number. */
+  async checkConnection() {
+    await this.call(`${this.phoneNumberId}?fields=id`, { method: 'GET' });
+  }
+
   /** Sends a message body built by textMessage() or a media message; returns the wamid. */
   async send(message: Obj): Promise<string> {
     const body = await this.call(`${this.phoneNumberId}/messages`, {
@@ -372,7 +484,8 @@ export class MetaClient {
       body: JSON.stringify(message),
     });
     const id = (body.messages as Obj[] | undefined)?.[0]?.id;
-    if (typeof id !== 'string') throw new MetaError('Meta returned no message id', 502);
+    if (typeof id !== 'string')
+      throw new MetaError('Meta returned no message id', 502);
     return id;
   }
 
@@ -389,9 +502,7 @@ export class MetaClient {
         block_users: [{ user: phone.replace(/\D/g, '') }],
       }),
     });
-    const failed = asArray(
-      (body.block_users as Obj | undefined)?.failed_users,
-    ) as Obj[];
+    const failed = asArray((body.block_users as Obj | undefined)?.failed_users);
     if (failed.length) {
       const detail = asArray(failed[0].errors)[0] as Obj | undefined;
       throw new MetaError(
@@ -427,7 +538,11 @@ export class MetaClient {
     const form = new FormData();
     form.append('messaging_product', 'whatsapp');
     form.append('type', mimeType);
-    form.append('file', new Blob([new Uint8Array(file)], { type: mimeType }), filename);
+    form.append(
+      'file',
+      new Blob([new Uint8Array(file)], { type: mimeType }),
+      filename,
+    );
     const body = await this.call(`${this.phoneNumberId}/media`, {
       method: 'POST',
       body: form,
@@ -436,17 +551,26 @@ export class MetaClient {
   }
 
   /** Downloads an inbound media file by its Meta media id. */
-  async downloadMedia(mediaId: string): Promise<{ body: Buffer; mimeType: string }> {
+  async downloadMedia(
+    mediaId: string,
+  ): Promise<{ body: Buffer; mimeType: string }> {
     const meta = await this.call(mediaId, { method: 'GET' });
     const response = await this.fetchImpl(String(meta.url), {
       headers: { authorization: `Bearer ${this.accessToken}` },
       signal: AbortSignal.timeout(60000),
     });
     if (!response.ok)
-      throw new MetaError(`Media download failed: ${response.status}`, response.status);
+      throw new MetaError(
+        `Media download failed: ${response.status}`,
+        response.status,
+      );
     return {
       body: Buffer.from(await response.arrayBuffer()),
-      mimeType: String(meta.mime_type ?? response.headers.get('content-type') ?? 'application/octet-stream'),
+      mimeType: String(
+        meta.mime_type ??
+          response.headers.get('content-type') ??
+          'application/octet-stream',
+      ),
     };
   }
 }

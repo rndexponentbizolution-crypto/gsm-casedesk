@@ -8,7 +8,11 @@ import {
   createParamDecorator,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { effectivePermissions, type Permission, type RoleName } from './permissions';
+import {
+  effectivePermissions,
+  type Permission,
+  type RoleName,
+} from './permissions';
 import { PrismaService } from './prisma.service';
 
 /**

@@ -15,7 +15,10 @@ const SYMBOLS = '!@#$%*?';
 
 /** A one-time password that meets the realm policy (12+ characters). */
 export function temporaryPassword(length = 16) {
-  const chars = Array.from({ length: length - 2 }, () => ALPHABET[randomInt(ALPHABET.length)]);
+  const chars = Array.from(
+    { length: length - 2 },
+    () => ALPHABET[randomInt(ALPHABET.length)],
+  );
   chars.push(String(randomInt(2, 10)), SYMBOLS[randomInt(SYMBOLS.length)]);
   // Shuffle so the digit and symbol are not always at the end.
   for (let i = chars.length - 1; i > 0; i--) {
@@ -35,7 +38,10 @@ const splitName = (name: string) => {
   const parts = name.trim().split(/\s+/);
   return { firstName: parts[0] ?? '', lastName: parts.slice(1).join(' ') };
 };
-export const keycloakName = (name: string, email: string): KeycloakUserInput => ({
+export const keycloakName = (
+  name: string,
+  email: string,
+): KeycloakUserInput => ({
   email,
   ...splitName(name),
 });
@@ -45,7 +51,10 @@ export class KeycloakAdmin {
   private token?: { value: string; expires: number };
 
   private config() {
-    const base = (process.env.KEYCLOAK_URL ?? 'http://localhost:8080').replace(/\/+$/, '');
+    const base = (process.env.KEYCLOAK_URL ?? 'http://localhost:8080').replace(
+      /\/+$/,
+      '',
+    );
     const realm = process.env.KEYCLOAK_REALM ?? 'gsm-casedesk';
     return {
       base,
@@ -60,24 +69,38 @@ export class KeycloakAdmin {
   }
 
   private async accessToken() {
-    if (this.token && this.token.expires > Date.now() + 10_000) return this.token.value;
+    if (this.token && this.token.expires > Date.now() + 10_000)
+      return this.token.value;
     const { base, realm, clientId, secret } = this.config();
     if (!secret)
       throw new ServiceUnavailableException(
         'Account management is not configured (KEYCLOAK_ADMIN_CLIENT_SECRET is missing).',
       );
-    const response = await fetch(`${base}/realms/${realm}/protocol/openid-connect/token`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ grant_type: 'client_credentials', client_id: clientId, client_secret: secret }),
-      signal: AbortSignal.timeout(15000),
-    }).catch(() => null);
+    const response = await fetch(
+      `${base}/realms/${realm}/protocol/openid-connect/token`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'client_credentials',
+          client_id: clientId,
+          client_secret: secret,
+        }),
+        signal: AbortSignal.timeout(15000),
+      },
+    ).catch(() => null);
     if (!response?.ok)
       throw new ServiceUnavailableException(
         `Keycloak refused the account-management client (${response?.status ?? 'unreachable'}).`,
       );
-    const body = (await response.json()) as { access_token: string; expires_in: number };
-    this.token = { value: body.access_token, expires: Date.now() + body.expires_in * 1000 };
+    const body = (await response.json()) as {
+      access_token: string;
+      expires_in: number;
+    };
+    this.token = {
+      value: body.access_token,
+      expires: Date.now() + body.expires_in * 1000,
+    };
     return this.token.value;
   }
 
@@ -95,12 +118,18 @@ export class KeycloakAdmin {
     if (!response.ok) {
       let detail = '';
       try {
-        const error = (await response.json()) as { errorMessage?: string; error?: string };
+        const error = (await response.json()) as {
+          errorMessage?: string;
+          error?: string;
+        };
         detail = error.errorMessage ?? error.error ?? '';
       } catch {
         /* no JSON body */
       }
-      throw new KeycloakError(response.status, detail || `Keycloak ${method} ${path} failed (${response.status})`);
+      throw new KeycloakError(
+        response.status,
+        detail || `Keycloak ${method} ${path} failed (${response.status})`,
+      );
     }
     return response;
   }
@@ -118,11 +147,18 @@ export class KeycloakAdmin {
       credentials: [{ type: 'password', value: password, temporary: true }],
     });
     const id = response.headers.get('location')?.split('/').at(-1);
-    if (!id) throw new KeycloakError(502, 'Keycloak created the user but returned no id');
+    if (!id)
+      throw new KeycloakError(
+        502,
+        'Keycloak created the user but returned no id',
+      );
     return id;
   }
 
-  async updateUser(id: string, changes: Partial<KeycloakUserInput> & { enabled?: boolean }) {
+  async updateUser(
+    id: string,
+    changes: Partial<KeycloakUserInput> & { enabled?: boolean },
+  ) {
     const user: Record<string, unknown> = { ...changes };
     if (changes.email) user.username = changes.email;
     await this.call('PUT', `/users/${id}`, user);
@@ -135,7 +171,36 @@ export class KeycloakAdmin {
 
   /** Sets a new temporary password the user must change at next sign-in. */
   async resetPassword(id: string, password: string) {
-    await this.call('PUT', `/users/${id}/reset-password`, { type: 'password', value: password, temporary: true });
+    await this.call('PUT', `/users/${id}/reset-password`, {
+      type: 'password',
+      value: password,
+      temporary: true,
+    });
+  }
+
+  /**
+   * Makes the user set up a new authenticator app at next sign-in, and removes the old
+   * one. The requirement goes on first, so a failure half-way never leaves an account
+   * that can sign in without one.
+   */
+  async resetAuthenticator(id: string) {
+    const user = (await (await this.call('GET', `/users/${id}`)).json()) as {
+      requiredActions?: string[];
+    };
+    await this.call('PUT', `/users/${id}`, {
+      ...user,
+      requiredActions: [
+        ...new Set([...(user.requiredActions ?? []), 'CONFIGURE_TOTP']),
+      ],
+    });
+    const response = await this.call('GET', `/users/${id}/credentials`);
+    const credentials = (await response.json()) as Array<{
+      id: string;
+      type: string;
+    }>;
+    for (const credential of credentials)
+      if (credential.type === 'otp')
+        await this.call('DELETE', `/users/${id}/credentials/${credential.id}`);
   }
 
   async deleteUser(id: string) {
@@ -143,7 +208,10 @@ export class KeycloakAdmin {
   }
 
   async findByEmail(email: string): Promise<{ id: string } | null> {
-    const response = await this.call('GET', `/users?email=${encodeURIComponent(email)}&exact=true`);
+    const response = await this.call(
+      'GET',
+      `/users?email=${encodeURIComponent(email)}&exact=true`,
+    );
     const users = (await response.json()) as Array<{ id: string }>;
     return users[0] ?? null;
   }

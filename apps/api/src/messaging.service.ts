@@ -156,13 +156,22 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
       if (next === 'FAILED') {
         await tx.outboundMessageOutbox.updateMany({
           where: { messageId: message.id },
-          data: { status: 'FAILED', error: update.error || 'Meta reported failure' },
+          data: {
+            status: 'FAILED',
+            error: update.error || 'Meta reported failure',
+          },
         });
-        await this.audits.record(tx, message.ticketId, 'system', 'MESSAGE_FAILED', {
-          messageId: message.id,
-          error: update.error || 'Meta reported failure',
-          stage: 'delivery',
-        });
+        await this.audits.record(
+          tx,
+          message.ticketId,
+          'system',
+          'MESSAGE_FAILED',
+          {
+            messageId: message.id,
+            error: update.error || 'Meta reported failure',
+            stage: 'delivery',
+          },
+        );
       }
     });
   }
@@ -171,10 +180,10 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
 
   async processInbound() {
     const rows = await this.prisma.$queryRaw<InboundRow[]>`
-      UPDATE "InboundWebhookEvent" SET status = 'PROCESSING', "lockedAt" = now()
+      UPDATE "InboundWebhookEvent" SET status = 'PROCESSING', "lockedAt" = (now() AT TIME ZONE 'UTC')
       WHERE id IN (
         SELECT id FROM "InboundWebhookEvent"
-        WHERE status = 'RECEIVED' AND "nextAttemptAt" <= now()
+        WHERE status = 'RECEIVED' AND "nextAttemptAt" <= (now() AT TIME ZONE 'UTC')
         ORDER BY "createdAt" LIMIT ${BATCH}
         FOR UPDATE SKIP LOCKED)
       RETURNING id, "providerId", "rawPayload", "retryCount", "createdAt"`;
@@ -188,7 +197,10 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
     try {
       // Not on the allowlist: warn or block, and never download what they sent.
       if (!(await this.app.isAllowed(message.phone))) {
-        const outcome = await this.unregistered.handle(message.phone, message.text);
+        const outcome = await this.unregistered.handle(
+          message.phone,
+          message.text,
+        );
         await this.prisma.inboundWebhookEvent.update({
           where: { id: row.id },
           data: {
@@ -216,22 +228,37 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
           text: message.text,
           replyId: message.replyId,
           providerId: message.id,
-          mediaType: message.media ? mediaKind(message.media.mimeType) : undefined,
+          mediaType: message.media
+            ? mediaKind(message.media.mimeType)
+            : undefined,
           media,
         },
         false,
       );
       await this.prisma.inboundWebhookEvent.update({
         where: { id: row.id },
-        data: { status: 'PROCESSED', processedAt: new Date(), error: null, lockedAt: null },
+        data: {
+          status: 'PROCESSED',
+          processedAt: new Date(),
+          error: null,
+          lockedAt: null,
+        },
       });
     } catch (error) {
       const text = (error as Error).message;
-      if (error instanceof BadRequestException && /not a registered field agent/.test(text)) {
+      if (
+        error instanceof BadRequestException &&
+        /not a registered field agent/.test(text)
+      ) {
         // Someone who isn't a field agent messaged the number: nothing to retry.
         await this.prisma.inboundWebhookEvent.update({
           where: { id: row.id },
-          data: { status: 'IGNORED', error: text, processedAt: new Date(), lockedAt: null },
+          data: {
+            status: 'IGNORED',
+            error: text,
+            processedAt: new Date(),
+            lockedAt: null,
+          },
         });
         return;
       }
@@ -247,7 +274,9 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
           lockedAt: null,
         },
       });
-      this.log.warn(`Inbound ${row.providerId} attempt ${attempts} failed: ${text}`);
+      this.log.warn(
+        `Inbound ${row.providerId} attempt ${attempts} failed: ${text}`,
+      );
       if (giveUp) reportError(error, 'inbound-message');
     }
   }
@@ -256,10 +285,10 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
 
   async processOutbox() {
     const rows = await this.prisma.$queryRaw<OutboxRow[]>`
-      UPDATE "OutboundMessageOutbox" SET status = 'SENDING', "updatedAt" = now()
+      UPDATE "OutboundMessageOutbox" SET status = 'SENDING', "updatedAt" = (now() AT TIME ZONE 'UTC')
       WHERE id IN (
         SELECT id FROM "OutboundMessageOutbox"
-        WHERE status = 'PENDING' AND "nextAttemptAt" <= now()
+        WHERE status = 'PENDING' AND "nextAttemptAt" <= (now() AT TIME ZONE 'UTC')
         ORDER BY "createdAt" LIMIT ${BATCH}
         FOR UPDATE SKIP LOCKED)
       RETURNING id, "messageId", payload, "retryCount"`;
@@ -272,18 +301,35 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
       ).map((message) => [message.id, message.createdAt.getTime()]),
     );
     // Send in creation order so a conversation reads correctly.
-    rows.sort((a, b) => (created.get(a.messageId) ?? 0) - (created.get(b.messageId) ?? 0));
+    rows.sort(
+      (a, b) =>
+        (created.get(a.messageId) ?? 0) - (created.get(b.messageId) ?? 0),
+    );
     for (const row of rows) await this.deliver(row);
   }
 
   private async send(payload: OutboundPayload) {
     if (payload.kind === 'text') return this.meta.send(textMessage(payload));
-    if (payload.kind === 'template')
-      return this.meta.send(templateMessage(payload));
+    if (payload.kind === 'template') {
+      const header = payload.headerFile;
+      const id = header
+        ? await this.meta.uploadMedia(
+            await this.storage.get(header.storageKey),
+            header.mimeType,
+            header.filename,
+          )
+        : undefined;
+      return this.meta.send(templateMessage(payload, id));
+    }
     const file = await this.storage.get(payload.storageKey);
-    const mediaId = await this.meta.uploadMedia(file, payload.mimeType, payload.filename);
+    const mediaId = await this.meta.uploadMedia(
+      file,
+      payload.mimeType,
+      payload.filename,
+    );
     const media: Record<string, string> = { id: mediaId };
-    if (payload.caption && payload.mediaType !== 'audio') media.caption = payload.caption;
+    if (payload.caption && payload.mediaType !== 'audio')
+      media.caption = payload.caption;
     if (payload.mediaType === 'document') media.filename = payload.filename;
     return this.meta.send({
       messaging_product: 'whatsapp',
@@ -308,11 +354,17 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
           where: { id: row.id },
           data: { status: 'SENT', providerId: wamid, error: null },
         });
-        await this.audits.record(tx, message.ticketId, 'system', 'MESSAGE_SENT', {
-          messageId: message.id,
-          provider: 'meta',
-          attempts: row.retryCount + 1,
-        });
+        await this.audits.record(
+          tx,
+          message.ticketId,
+          'system',
+          'MESSAGE_SENT',
+          {
+            messageId: message.id,
+            provider: 'meta',
+            attempts: row.retryCount + 1,
+          },
+        );
       });
     } catch (error) {
       const text = (error as Error).message.slice(0, 500);
@@ -329,12 +381,18 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
             where: { id: row.id },
             data: { status: 'FAILED', retryCount: attempts, error: text },
           });
-          await this.audits.record(tx, message.ticketId, 'system', 'MESSAGE_FAILED', {
-            messageId: message.id,
-            error: text,
-            attempts,
-            permanent,
-          });
+          await this.audits.record(
+            tx,
+            message.ticketId,
+            'system',
+            'MESSAGE_FAILED',
+            {
+              messageId: message.id,
+              error: text,
+              attempts,
+              permanent,
+            },
+          );
         });
       } else {
         await this.prisma.outboundMessageOutbox.update({
@@ -347,7 +405,9 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
           },
         });
       }
-      this.log.warn(`Outbound ${row.messageId} attempt ${attempts} failed: ${text}`);
+      this.log.warn(
+        `Outbound ${row.messageId} attempt ${attempts} failed: ${text}`,
+      );
     }
   }
 
@@ -373,11 +433,20 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
         });
         await tx.outboundMessageOutbox.update({
           where: { id: row.id },
-          data: { status: 'AMBIGUOUS', error: 'Interrupted while sending; delivery unknown' },
+          data: {
+            status: 'AMBIGUOUS',
+            error: 'Interrupted while sending; delivery unknown',
+          },
         });
-        await this.audits.record(tx, message.ticketId, 'system', 'MESSAGE_AMBIGUOUS', {
-          messageId: message.id,
-        });
+        await this.audits.record(
+          tx,
+          message.ticketId,
+          'system',
+          'MESSAGE_AMBIGUOUS',
+          {
+            messageId: message.id,
+          },
+        );
       });
   }
 
@@ -402,7 +471,10 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
         where: {
           OR: [
             { status: 'FAILED' },
-            { status: { in: ['RECEIVED', 'PROCESSING'] }, createdAt: { lt: stuckBefore } },
+            {
+              status: { in: ['RECEIVED', 'PROCESSING'] },
+              createdAt: { lt: stuckBefore },
+            },
           ],
         },
         orderBy: { createdAt: 'desc' },
@@ -424,7 +496,8 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
           status: row.status,
           attempts: row.retryCount,
           error: row.error,
-          nextAttemptAt: row.status === 'PENDING' ? row.nextAttemptAt.toISOString() : null,
+          nextAttemptAt:
+            row.status === 'PENDING' ? row.nextAttemptAt.toISOString() : null,
           updatedAt: row.updatedAt.toISOString(),
           to: payload?.to ?? null,
           preview:
@@ -454,10 +527,14 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
   async retryOutbound(actor: Access, id: string) {
     requirePermission(actor, 'operations.manage');
     const user = actor.id;
-    const row = await this.prisma.outboundMessageOutbox.findUnique({ where: { id } });
+    const row = await this.prisma.outboundMessageOutbox.findUnique({
+      where: { id },
+    });
     if (!row) throw new NotFoundException('Outbound message not found');
     if (!['FAILED', 'AMBIGUOUS'].includes(row.status))
-      throw new BadRequestException(`Only failed or ambiguous sends can be retried (this one is ${row.status})`);
+      throw new BadRequestException(
+        `Only failed or ambiguous sends can be retried (this one is ${row.status})`,
+      );
     await this.prisma.$transaction(async (tx) => {
       await this.audits.lock(tx);
       const message = await tx.message.update({
@@ -480,18 +557,33 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
   async dismissOutbound(actor: Access, id: string) {
     requirePermission(actor, 'operations.manage');
     const user = actor.id;
-    const row = await this.prisma.outboundMessageOutbox.findUnique({ where: { id } });
+    const row = await this.prisma.outboundMessageOutbox.findUnique({
+      where: { id },
+    });
     if (!row) throw new NotFoundException('Outbound message not found');
     if (!['FAILED', 'AMBIGUOUS'].includes(row.status))
-      throw new BadRequestException(`Only failed or ambiguous sends can be dismissed (this one is ${row.status})`);
+      throw new BadRequestException(
+        `Only failed or ambiguous sends can be dismissed (this one is ${row.status})`,
+      );
     await this.prisma.$transaction(async (tx) => {
       await this.audits.lock(tx);
-      const message = await tx.message.findUniqueOrThrow({ where: { id: row.messageId } });
-      await tx.outboundMessageOutbox.update({ where: { id }, data: { status: 'DISMISSED' } });
-      await this.audits.record(tx, message.ticketId, user, 'OUTBOUND_DISMISSED', {
-        messageId: message.id,
-        previousStatus: row.status,
+      const message = await tx.message.findUniqueOrThrow({
+        where: { id: row.messageId },
       });
+      await tx.outboundMessageOutbox.update({
+        where: { id },
+        data: { status: 'DISMISSED' },
+      });
+      await this.audits.record(
+        tx,
+        message.ticketId,
+        user,
+        'OUTBOUND_DISMISSED',
+        {
+          messageId: message.id,
+          previousStatus: row.status,
+        },
+      );
     });
     return { id, status: 'DISMISSED' };
   }
@@ -499,7 +591,9 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
   async retryInbound(actor: Access, id: string) {
     requirePermission(actor, 'operations.manage');
     const user = actor.id;
-    const row = await this.prisma.inboundWebhookEvent.findUnique({ where: { id } });
+    const row = await this.prisma.inboundWebhookEvent.findUnique({
+      where: { id },
+    });
     if (!row) throw new NotFoundException('Inbound event not found');
     if (row.status === 'PROCESSED')
       throw new BadRequestException('This message was already processed');
@@ -507,7 +601,12 @@ export class MessagingService implements OnModuleInit, OnModuleDestroy {
       await this.audits.lock(tx);
       await tx.inboundWebhookEvent.update({
         where: { id },
-        data: { status: 'RECEIVED', retryCount: 0, nextAttemptAt: new Date(), lockedAt: null },
+        data: {
+          status: 'RECEIVED',
+          retryCount: 0,
+          nextAttemptAt: new Date(),
+          lockedAt: null,
+        },
       });
       await this.audits.record(tx, null, user, 'INBOUND_RETRIED', {
         eventId: id,

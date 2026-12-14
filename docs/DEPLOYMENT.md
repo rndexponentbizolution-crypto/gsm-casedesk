@@ -40,6 +40,10 @@ Permissions (each person: role defaults, plus grants, minus revokes):
 
 Safeguards: nobody can remove their own staff-management access or deactivate themselves, and CaseDesk refuses any change that would leave nobody able to manage staff. Every account change is audited; temporary passwords are never stored or logged.
 
+Lost phone: **Reset authenticator** under Staff & access removes the old authenticator app, and issues a one-time password. Nobody can reset their own; keep at least two administrators.
+
+Ticket routing: a new PIN reset goes to the least-loaded available back-office person below their capacity. Staff switch themselves between Available and Away in the top bar. When nobody can take a ticket it waits as Unassigned, and is handed out (most urgent first) within about 10 seconds of someone becoming available or finishing a ticket. Deactivating someone, or removing their permission to work tickets, puts their open tickets back in the queue. A supervisor can still assign past someone's capacity by hand.
+
 Break-glass tools (`npm run staff -- ...`, or `node dist/cli/staff.js ...` in the container): `list`, `bootstrap-admin` (only while no administrator exists), `deactivate`, `reactivate`.
 
 ## Meta WhatsApp
@@ -48,11 +52,14 @@ Break-glass tools (`npm run staff -- ...`, or `node dist/cli/staff.js ...` in th
 ## Attachments and virus scanning
 Attachments are stored in S3-compatible storage (`S3_*`; MinIO in Compose). Leaving `S3_BUCKET` empty keeps them in memory instead (offline mode only). To scan them locally, run `docker compose --profile scan up -d clamav` and set `CLAMAV_HOST=localhost`; infected files are never stored or served.
 
+## Staging
+See [STAGING.md](STAGING.md): everything on one server, with HTTPS.
+
 ## Production
-See [PRODUCTION.md](PRODUCTION.md) for the go-live runbook.
+See [PRODUCTION.md](PRODUCTION.md) for the go-live runbook, and [PILOT.md](PILOT.md) for the pilot.
 
 ## Operations
 - Back up PostgreSQL (both the `casedesk` and `keycloak` databases) before upgrades.
-- Monitor `/health`, the Operations page, and run `npm run audit:verify` nightly.
+- Monitor `/health` and set `ALERT_WEBHOOK_URL` (see PRODUCTION.md, step 7). The audit trail is checked daily.
 - Use HTTPS and keep PostgreSQL, Redis, Keycloak's admin console and MinIO off the public network.
 - Never deploy real customer data before MTN security and compliance approval.

@@ -1,6 +1,6 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
-import type { ResponseEffect, StandardResponse, Ticket, TicketStatus } from "./api";
+import type { ResponseEffect, StandardResponse, Ticket, TicketStatus, TicketSummary } from "./api";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -38,7 +38,7 @@ export const withBot = (ticket: Pick<Ticket, "botState" | "status">) =>
   isOpen(ticket) && ["MENU", "OTHER_MENU", "AWAITING_PIN_DETAILS"].includes(ticket.botState);
 
 /** Ticket is waiting on us: the last message came from the field agent and the bot isn't handling it. */
-export const awaitingReply = (ticket: Ticket) => isOpen(ticket) && !withBot(ticket) && ticket.messages.at(-1)?.direction === "INBOUND";
+export const awaitingReply = (ticket: TicketSummary) => isOpen(ticket) && !withBot(ticket) && ticket.lastMessage?.direction === "INBOUND";
 
 export const BOT_STATE_LABEL: Record<string, string> = {
   MENU: "Choosing query type",
@@ -162,6 +162,7 @@ const AUDIT_LABEL: Record<string, string> = {
   TICKET_CREATED: "Ticket created",
   TICKET_ASSIGNED: "Assigned",
   TICKET_REASSIGNED: "Reassigned",
+  TICKET_RELEASED: "Returned to the queue",
   MESSAGE_RECEIVED: "Message received",
   REPLY_SUBMITTED: "Reply submitted",
   TEMPLATE_SUBMITTED: "WhatsApp template sent",
@@ -173,6 +174,9 @@ const AUDIT_LABEL: Record<string, string> = {
   PIN_RESET_ROUTED: "PIN reset routed · high priority · 5 min SLA",
   BOT_REDIRECTED_TO_EMAIL: "Bot redirected to email",
   TICKET_ESCALATED: "Escalated",
+  ESCALATION_EMAIL_SENT: "Escalation email sent",
+  ESCALATION_EMAIL_FAILED: "Escalation email failed",
+  ESCALATION_EMAIL_RETRIED: "Escalation email retried",
   CASE_UPDATED: "Case details updated",
   MESSAGE_QUEUED: "Reply queued for WhatsApp",
   MESSAGE_FAILED: "WhatsApp delivery failed",
@@ -199,6 +203,7 @@ export function describeAudit(type: string, metadata: Record<string, unknown>, n
   const name = (id: unknown) => (typeof id === "string" ? names.get(id) ?? id : "—");
   if (type === "TICKET_ASSIGNED") return `${label} to ${name(metadata.userId)}`;
   if (type === "TICKET_REASSIGNED") return `${label} from ${name(metadata.from)} to ${name(metadata.to)}`;
+  if (type === "TICKET_RELEASED") return `${label} from ${name(metadata.from)}`;
   if (type === "TICKET_ESCALATED" && typeof metadata.subject === "string") return `${label}: ${metadata.subject}`;
   if (type === "BOT_QUERY_SELECTED" && typeof metadata.queryType === "string") return `Bot: ${metadata.queryType === "PIN_RESET" ? "PIN reset" : metadata.queryType} selected`;
   if (type === "TICKET_STATUS_CHANGED" && typeof metadata.to === "string")

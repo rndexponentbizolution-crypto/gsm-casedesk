@@ -1,22 +1,23 @@
 "use client";
 
-import { Check, Copy, FileUp, KeyRound, Lock, Pencil, Plus, Search, ShieldCheck, UserMinus, UserPlus, X } from "lucide-react";
+import { Check, Copy, FileUp, KeyRound, Smartphone, Lock, Pencil, Plus, Search, ShieldCheck, UserMinus, UserPlus, X } from "lucide-react";
 import { useMemo, useState, type FormEvent } from "react";
 import {
   useCreateStaff,
   useDashboard,
   useFieldAgents,
   usePermissionCatalog,
-  useResetPassword,
+  useResetAuthenticator, useResetPassword,
   useSaveFieldAgent,
   useStaff,
+  useFieldAgentActivity,
   useTickets,
   useUpdateStaff,
   type FieldAgentInput,
   type PermissionCatalog,
   type StaffMember,
 } from "@/lib/api";
-import { awaitingReply, cn, isOpen, listTime } from "@/lib/format";
+import { awaitingReply, cn, listTime } from "@/lib/format";
 import { ROLE_TITLE, useIdentity, type Permission, type Role } from "@/lib/identity";
 import { AllowlistImport, UnregisteredNumbers } from "../allowlist";
 import { Meter } from "../charts";
@@ -55,6 +56,7 @@ export function FieldAgentsView() {
   const { can } = useIdentity();
   const agents = useFieldAgents();
   const tickets = useTickets();
+  const activity = useFieldAgentActivity();
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<(FieldAgentInput & { id?: string }) | null>(null);
   const [importing, setImporting] = useState(false);
@@ -66,10 +68,10 @@ export function FieldAgentsView() {
       .filter((agent) => !needle || `${agent.name} ${agent.phone} ${agent.region ?? ""} ${agent.employeeId ?? ""} ${agent.storeName ?? ""}`.toLowerCase().includes(needle))
       .map((agent) => {
         const theirs = (tickets.data ?? []).filter((ticket) => ticket.agent.phone === agent.phone);
-        const last = theirs.map((ticket) => ticket.lastMessageAt).sort().at(-1);
-        return { agent, total: theirs.length, open: theirs.filter(isOpen).length, waiting: theirs.filter(awaitingReply).length, last };
+        const row = activity.data?.find((item) => item.agentId === agent.id);
+        return { agent, total: row?.total ?? 0, open: theirs.length, waiting: theirs.filter(awaitingReply).length, last: row?.last };
       });
-  }, [agents.data, tickets.data, query]);
+  }, [agents.data, tickets.data, activity.data, query]);
 
   return (
     <div className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
@@ -450,14 +452,37 @@ function AddStaff({ catalog, onClose, onCreated }: { catalog: PermissionCatalog;
   );
 }
 
+/** How many open tickets someone may hold before new ones go elsewhere. */
+function WorkloadLimit({ value, name, busy, onSave }: { value: number; name: string; busy: boolean; onSave: (value: number) => void }) {
+  const [draft, setDraft] = useState(String(value));
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    onSave(Number(draft));
+  };
+  return (
+    <form onSubmit={submit} className="flex items-center gap-2 text-sm text-slate-700">
+      <label className="flex items-center gap-2">
+        Most open tickets
+        <input type="number" required min={0} max={500} step={1} value={draft} onChange={(event) => setDraft(event.target.value)} aria-label={`Most open tickets for ${name}`} className={cn(inputClass, "w-20 py-1")} />
+      </label>
+      {draft !== String(value) && (
+        <Button type="submit" size="sm" disabled={busy}>
+          Save
+        </Button>
+      )}
+    </form>
+  );
+}
+
 function StaffCard({ member, catalog, isSelf, openTickets, onPassword }: { member: StaffMember; catalog: PermissionCatalog; isSelf: boolean; openTickets?: number; onPassword: (password: string) => void }) {
   const update = useUpdateStaff();
   const reset = useResetPassword();
+  const resetAuthenticator = useResetAuthenticator();
   const [editing, setEditing] = useState(false);
   const [role, setRole] = useState<Role>(member.role);
   const [permissions, setPermissions] = useState(() => new Set(member.permissions));
   const [notice, setNotice] = useState<string | null>(null);
-  const error = update.error ?? reset.error;
+  const error = update.error ?? reset.error ?? resetAuthenticator.error;
 
   const startEdit = () => {
     setRole(member.role);
@@ -469,7 +494,7 @@ function StaffCard({ member, catalog, isSelf, openTickets, onPassword }: { membe
   const setActive = (active: boolean) =>
     update.mutate(
       { id: member.id, active },
-      { onSuccess: (result) => setNotice(result.openTicketsToReassign ? `${member.name} still holds ${result.openTicketsToReassign} open ticket(s). Reassign them from All tickets.` : null) },
+      { onSuccess: (result) => setNotice(result.ticketsReleased ? `${result.ticketsReleased} open ticket(s) went back to the queue for other staff.` : null) },
     );
 
   return (
@@ -499,6 +524,18 @@ function StaffCard({ member, catalog, isSelf, openTickets, onPassword }: { membe
             <KeyRound size={14} aria-hidden /> Reset password
           </Button>
           {!isSelf && (
+            <Button
+              size="sm"
+              variant="ghost"
+              title="For a lost phone: they set up a new authenticator app and choose a new password"
+              loading={resetAuthenticator.isPending}
+              disabled={!member.active}
+              onClick={() => resetAuthenticator.mutate(member.id, { onSuccess: (result) => onPassword(result.temporaryPassword) })}
+            >
+              <Smartphone size={14} aria-hidden /> Reset authenticator
+            </Button>
+          )}
+          {!isSelf && (
             <Button size="sm" variant="ghost" loading={update.isPending && update.variables?.active !== undefined} onClick={() => setActive(!member.active)}>
               <UserMinus size={14} aria-hidden /> {member.active ? "Deactivate" : "Reactivate"}
             </Button>
@@ -507,11 +544,12 @@ function StaffCard({ member, catalog, isSelf, openTickets, onPassword }: { membe
       </div>
 
       {member.permissions.includes("tickets.reply") && member.active && (
-        <div className="mt-4 grid gap-4 sm:grid-cols-[auto_1fr] sm:items-center">
+        <div className="mt-4 grid gap-4 sm:grid-cols-[auto_auto_1fr] sm:items-center">
           <label className="flex items-center gap-2 text-sm text-slate-700">
             <input type="checkbox" checked={member.availability} onChange={(event) => update.mutate({ id: member.id, availability: event.target.checked })} />
             Receives new tickets
           </label>
+          <WorkloadLimit key={member.capacity} value={member.capacity} name={member.name} busy={update.isPending} onSave={(capacity) => update.mutate({ id: member.id, capacity })} />
           {openTickets !== undefined && <Meter value={openTickets} max={member.capacity || 1} label={`${member.name} workload`} />}
         </div>
       )}
@@ -537,7 +575,7 @@ function StaffCard({ member, catalog, isSelf, openTickets, onPassword }: { membe
             </select>
           </Field>
           <PermissionPicker role={role} value={permissions} onChange={setPermissions} catalog={catalog} locked={isSelf ? ["staff.manage"] : []} />
-          {isSelf && <p className="text-xs text-slate-500">You can't change your own role or remove your own staff access; another administrator can.</p>}
+          {isSelf && <p className="text-xs text-slate-500">You can&apos;t change your own role or remove your own staff access; another administrator can.</p>}
           <div className="flex gap-2">
             <Button variant="primary" size="sm" loading={update.isPending} onClick={save}>
               Save access

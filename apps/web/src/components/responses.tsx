@@ -79,7 +79,6 @@ export function ResponsePicker({
   }, [active]);
 
   const current = filtered[active];
-  let lastCategory = "";
 
   return (
     <div
@@ -121,8 +120,7 @@ export function ResponsePicker({
         <div ref={listRef} className="scrollbar-thin min-h-0 overflow-y-auto py-1" role="listbox" aria-label="Responses">
           {filtered.length === 0 && <p className="px-4 py-8 text-center text-sm text-slate-400">No responses match.</p>}
           {filtered.map((response, index) => {
-            const header = response.category !== lastCategory;
-            lastCategory = response.category;
+            const header = response.category !== filtered[index - 1]?.category;
             return (
               <div key={response.id}>
                 {header && <p className="px-3 pb-1 pt-3 text-[10px] font-semibold uppercase tracking-wider text-slate-400">{response.category}</p>}

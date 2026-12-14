@@ -38,7 +38,9 @@ async function bootstrap() {
   app.enableCors({ origin: origins });
   log.log(`CORS allowed origins: ${origins.join(', ')}`);
   log.log(`Messaging mode: ${mode}`);
-  log.log(`Error tracking: ${errorTrackingEnabled ? 'on' : 'off (SENTRY_DSN not set)'}`);
+  log.log(
+    `Error tracking: ${errorTrackingEnabled ? 'on' : 'off (SENTRY_DSN not set)'}`,
+  );
   app.use(helmet());
   app.useGlobalPipes(
     new ValidationPipe({

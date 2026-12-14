@@ -32,7 +32,17 @@ ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL \
     NEXT_PUBLIC_SENTRY_DSN=$NEXT_PUBLIC_SENTRY_DSN \
     NEXT_PUBLIC_SENTRY_ENVIRONMENT=$NEXT_PUBLIC_SENTRY_ENVIRONMENT \
     NEXT_TELEMETRY_DISABLED=1
-RUN npm run build --workspace=@gsm-casedesk/web
+# Optional, for readable browser stack traces: pass SENTRY_ORG/SENTRY_PROJECT (and
+# SENTRY_URL if self-hosted) plus --secret id=sentry_auth_token,env=SENTRY_AUTH_TOKEN.
+ARG SENTRY_ORG=
+ARG SENTRY_PROJECT=
+ARG SENTRY_URL=
+RUN --mount=type=secret,id=sentry_auth_token \
+    if [ -s /run/secrets/sentry_auth_token ]; then \
+      export SENTRY_AUTH_TOKEN="$(cat /run/secrets/sentry_auth_token)" SENTRY_ORG="$SENTRY_ORG" SENTRY_PROJECT="$SENTRY_PROJECT"; \
+      if [ -n "$SENTRY_URL" ]; then export SENTRY_URL; fi; \
+    fi; \
+    npm run build --workspace=@gsm-casedesk/web
 
 FROM base AS prod-deps
 RUN npm ci --workspace=@gsm-casedesk/web --include-workspace-root=false --omit=dev

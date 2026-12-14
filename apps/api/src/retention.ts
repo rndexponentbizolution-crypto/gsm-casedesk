@@ -68,7 +68,9 @@ export interface RetentionResult {
   ticketsSkipped: number;
   messages: number;
   attachments: number;
-  /** Stored files that could not be deleted (the bucket lifecycle rule is the backstop). */
+  /** Files moved to the Drive retention archive for a person to delete. */
+  filesArchived: number;
+  /** Stored files that could not be deleted or archived (the bucket lifecycle rule is the backstop). */
   filesFailed: number;
   webhookEvents: number;
   outbox: number;
@@ -120,7 +122,9 @@ export class RetentionService implements OnModuleInit, OnModuleDestroy {
       this.log.log(`Retention pass done: ${summarise(result)}`);
       if (result.filesFailed)
         this.log.warn(
-          `${result.filesFailed} stored files could not be deleted; the bucket lifecycle rule will remove them.`,
+          this.storage.kind === 'drive'
+            ? `${result.filesFailed} files could not be moved to the Drive retention archive; they stay in their ticket folders.`
+            : `${result.filesFailed} stored files could not be deleted; the bucket lifecycle rule will remove them.`,
         );
     } catch (error) {
       this.log.error(`Retention pass failed: ${(error as Error).message}`);
@@ -148,6 +152,7 @@ export class RetentionService implements OnModuleInit, OnModuleDestroy {
       ticketsSkipped: 0,
       messages: 0,
       attachments: 0,
+      filesArchived: 0,
       filesFailed: 0,
       webhookEvents: 0,
       outbox: 0,
@@ -184,11 +189,21 @@ export class RetentionService implements OnModuleInit, OnModuleDestroy {
     }
 
     // Last, so the events recording this pass's deletions are themselves kept.
-    if (settings.audit !== null)
-      result.auditEvents = await this.audits.purgeBefore(
-        cutoff(settings.audit),
-        dryRun,
-      );
+    if (settings.audit !== null) {
+      let before = cutoff(settings.audit);
+      // With Drive, the hourly copies must hold an event before it may go.
+      if (this.storage.drive) {
+        const last = await this.prisma.auditExport.findFirst({
+          orderBy: [{ throughCreatedAt: 'desc' }, { createdAt: 'desc' }],
+          select: { throughCreatedAt: true },
+        });
+        const copied = last
+          ? new Date(last.throughCreatedAt.getTime() + 1)
+          : new Date(0);
+        if (copied < before) before = copied;
+      }
+      result.auditEvents = await this.audits.purgeBefore(before, dryRun);
+    }
 
     return result;
   }
@@ -265,8 +280,14 @@ export class RetentionService implements OnModuleInit, OnModuleDestroy {
             .map((message) => message.id);
           const files = await tx.attachment.findMany({
             where: { messageId: { in: messageIds } },
-            select: { storageKey: true },
+            select: {
+              storageKey: true,
+              message: { select: { ticketId: true } },
+            },
           });
+          const references = new Map(
+            tickets.map((ticket) => [ticket.id, ticket.reference]),
+          );
 
           const outbox = await tx.outboundMessageOutbox.deleteMany({
             where: { messageId: { in: messageIds } },
@@ -297,9 +318,12 @@ export class RetentionService implements OnModuleInit, OnModuleDestroy {
             messages: messageIds.length,
             outbox: outbox.count,
             attachments: files.length,
-            keys: files
-              .map((file) => file.storageKey)
-              .filter((key): key is string => Boolean(key)),
+            files: files
+              .filter((file) => file.storageKey)
+              .map((file) => ({
+                key: file.storageKey!,
+                reference: references.get(file.message.ticketId)!,
+              })),
           };
         },
         { timeout: 60_000 },
@@ -314,9 +338,11 @@ export class RetentionService implements OnModuleInit, OnModuleDestroy {
       skipped.push(...batch.blocked);
       // Files go after the rows are gone: a failure leaves an orphaned object
       // (removed later by the bucket lifecycle rule), never a broken attachment.
-      for (const key of batch.keys) {
+      // On Drive they move to the retention archive instead, for a person to delete.
+      for (const { key, reference } of batch.files) {
         try {
-          await this.storage.delete(key);
+          if ((await this.storage.retire(key, reference)) === 'archived')
+            result.filesArchived++;
         } catch (error) {
           result.filesFailed++;
           this.log.warn(
@@ -336,6 +362,9 @@ export function summarise(result: RetentionResult) {
   return (
     `${verb} ${result.tickets} closed tickets (${result.messages} messages, ${result.attachments} attachments), ` +
     `${result.webhookEvents} inbound webhook events, ${result.outbox} outbox entries, ${result.auditEvents} audit events` +
+    (result.filesArchived
+      ? `; moved ${result.filesArchived} files to the Drive retention archive`
+      : '') +
     (result.ticketsSkipped
       ? `; kept ${result.ticketsSkipped} tickets with messages still in the outbox`
       : '')

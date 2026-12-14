@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { withSentryConfig } from "@sentry/nextjs/config";
 import path from "node:path";
 import { parseEnv } from "node:util";
 import type { NextConfig } from "next";
@@ -20,4 +21,14 @@ const nextConfig: NextConfig = {
   partialPrefetching: true,
 };
 
-export default nextConfig;
+// With a Sentry token at build time, upload source maps so browser stack traces are
+// readable, then delete them: they are never served. SENTRY_ORG, SENTRY_PROJECT and
+// (self-hosted) SENTRY_URL are read from the environment. A failed upload only warns.
+export default process.env.SENTRY_AUTH_TOKEN
+  ? withSentryConfig(nextConfig, {
+      silent: !process.env.CI,
+      telemetry: false,
+      sourcemaps: { deleteSourcemapsAfterUpload: true },
+      errorHandler: (error) => console.warn(`Source maps were not uploaded: ${error.message}`),
+    })
+  : nextConfig;

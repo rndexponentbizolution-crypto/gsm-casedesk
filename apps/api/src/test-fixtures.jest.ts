@@ -22,6 +22,15 @@ export function assertTestDatabase() {
     );
 }
 
+/**
+ * For a batch transaction (put it first): lets the rest of that transaction change
+ * the append-only audit tables. Only a database superuser can (see the
+ * drive_and_locked_audit migration). Tests use it to clear data and to simulate
+ * tampering by someone with full database rights, which the hash chain must catch.
+ */
+export const unlockAudit = (prisma: PrismaService) =>
+  prisma.$executeRaw`SET LOCAL casedesk.audit_unlock = 'on'`;
+
 const actor = (id: string, role: RoleName, name: string): Actor => ({
   id,
   role,
@@ -47,13 +56,43 @@ export async function seedFixtures(prisma: PrismaService) {
   for (const person of [SUP, AGENT_1, AGENT_2, ADMIN])
     await prisma.user.upsert({
       where: { keycloakId: person.id },
-      update: { active: true, availability: true, role: person.role, grantedPermissions: [], revokedPermissions: [] },
-      create: { keycloakId: person.id, name: person.name, email: person.email, role: person.role, teamId: team.id },
+      update: {
+        active: true,
+        availability: true,
+        role: person.role,
+        grantedPermissions: [],
+        revokedPermissions: [],
+      },
+      create: {
+        keycloakId: person.id,
+        name: person.name,
+        email: person.email,
+        role: person.role,
+        teamId: team.id,
+      },
     });
   const agents = [
-    { name: 'Test Field Agent One', phone: JOSEPH, employeeId: 'T-001', region: 'Lusaka', storeName: 'Test Store', shopType: 'Connect Store' },
-    { name: 'Test Field Agent Two', phone: RUTH, employeeId: 'T-002', region: 'Copperbelt', storeName: 'Test Container', shopType: 'Container' },
+    {
+      name: 'Test Field Agent One',
+      phone: JOSEPH,
+      employeeId: 'T-001',
+      region: 'Lusaka',
+      storeName: 'Test Store',
+      shopType: 'Connect Store',
+    },
+    {
+      name: 'Test Field Agent Two',
+      phone: RUTH,
+      employeeId: 'T-002',
+      region: 'Copperbelt',
+      storeName: 'Test Container',
+      shopType: 'Container',
+    },
   ];
   for (const agent of agents)
-    await prisma.fieldAgent.upsert({ where: { phone: agent.phone }, update: { active: true }, create: agent });
+    await prisma.fieldAgent.upsert({
+      where: { phone: agent.phone },
+      update: { active: true },
+      create: agent,
+    });
 }

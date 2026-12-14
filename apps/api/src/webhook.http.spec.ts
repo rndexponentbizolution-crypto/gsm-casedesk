@@ -12,7 +12,10 @@ describe('WhatsApp webhook (HTTP)', () => {
   let app: INestApplication<App>;
   const received: unknown[] = [];
   const saved = { ...process.env };
-  const body = JSON.stringify({ object: 'whatsapp_business_account', entry: [] });
+  const body = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [],
+  });
   const sign = (raw: string, secret = 'test-secret') =>
     `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}`;
 
@@ -43,12 +46,16 @@ describe('WhatsApp webhook (HTTP)', () => {
     process.env = saved;
   });
 
-  it('answers Meta\'s subscription check only with the right verify token', async () => {
+  it("answers Meta's subscription check only with the right verify token", async () => {
     await request(app.getHttpServer())
-      .get('/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=verify-me&hub.challenge=12345')
+      .get(
+        '/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=verify-me&hub.challenge=12345',
+      )
       .expect(200, '12345');
     await request(app.getHttpServer())
-      .get('/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=12345')
+      .get(
+        '/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=12345',
+      )
       .expect(403);
   });
 
@@ -64,7 +71,11 @@ describe('WhatsApp webhook (HTTP)', () => {
 
   it('rejects unsigned, wrongly signed and altered deliveries', async () => {
     const before = received.length;
-    await request(app.getHttpServer()).post('/webhooks/whatsapp').set('content-type', 'application/json').send(body).expect(401);
+    await request(app.getHttpServer())
+      .post('/webhooks/whatsapp')
+      .set('content-type', 'application/json')
+      .send(body)
+      .expect(401);
     await request(app.getHttpServer())
       .post('/webhooks/whatsapp')
       .set('content-type', 'application/json')

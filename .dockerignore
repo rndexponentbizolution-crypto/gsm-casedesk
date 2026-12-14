@@ -12,3 +12,5 @@
 docs
 tests
 *.log
+deploy
+e2e

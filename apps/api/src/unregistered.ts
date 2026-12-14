@@ -5,6 +5,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { randomUUID } from 'crypto';
+import { lastDigits, sendAlert } from './alerts';
 import { AuditService } from './audit.service';
 import { messagingMode } from './config';
 import { reportError } from './instrument';
@@ -48,12 +49,12 @@ export class UnregisteredSendersService {
     // One atomic increment, so concurrent workers count every message exactly once.
     const [sender] = await this.prisma.$queryRaw<
       Array<{ id: string; messageCount: number; blockedAt: Date | null }>
-    >`INSERT INTO "UnregisteredSender" (id, phone, "messageCount", "lastText")
-      VALUES (${randomUUID()}, ${phone}, 1, ${text?.slice(0, 200) ?? null})
+    >`INSERT INTO "UnregisteredSender" (id, phone, "messageCount", "lastText", "firstMessageAt", "lastMessageAt")
+      VALUES (${randomUUID()}, ${phone}, 1, ${text?.slice(0, 200) ?? null}, (now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC'))
       ON CONFLICT (phone) DO UPDATE SET
         "messageCount" = "UnregisteredSender"."messageCount" + 1,
         "lastText" = COALESCE(EXCLUDED."lastText", "UnregisteredSender"."lastText"),
-        "lastMessageAt" = now()
+        "lastMessageAt" = (now() AT TIME ZONE 'UTC')
       RETURNING id, "messageCount", "blockedAt"`;
 
     // Blocked already: say nothing more (Meta normally stops these arriving at all).
@@ -105,6 +106,10 @@ export class UnregisteredSendersService {
       metaBlocked,
       ...(metaBlockError ? { metaBlockError } : {}),
     });
+    // Not awaited: a slow chat service must not hold up the message queue.
+    void sendAlert(
+      `CaseDesk blocked ${lastDigits(phone)}, a number that is not on the allowlist, after ${sender.messageCount} messages${metaBlockError ? ' (WhatsApp refused the block; CaseDesk ignores it)' : ''}. Review it under Field agents.`,
+    );
     this.log.warn(
       `Blocked unregistered number ${phone} after ${sender.messageCount} messages`,
     );

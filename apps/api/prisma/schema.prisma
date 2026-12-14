@@ -127,6 +127,8 @@ model Ticket {
   outcome     String?
   /// Casework: log fields, validation/verification checklists, escalation details
   details     Json?
+  /// Google Drive folder holding this ticket's files (Drive storage only)
+  driveFolderId String?
   firstResponseAt DateTime?
   resolvedAt  DateTime?
   closedAt    DateTime?
@@ -135,10 +137,12 @@ model Ticket {
   assignments TicketAssignment[]
   messages    Message[]
   statusHistory TicketStatusHistory[]
+  emails      EmailOutbox[]
 
   @@index([status, teamId])
   @@index([lastMessageAt])
   @@index([queryType, status])
+  @@index([slaDueAt])
 }
 
 model TicketAssignment {
@@ -202,9 +206,12 @@ model Attachment {
   mimeType  String
   size      Int
   scanStatus String @default("PENDING")
+  /// When the Drive filing worker moved the file into its ticket's folder (Drive only)
+  filedAt   DateTime?
   createdAt DateTime @default(now())
 
   @@index([messageId])
+  @@index([filedAt])
 }
 
 /// One inbound WhatsApp message from Meta's webhook, stored before processing.
@@ -276,6 +283,66 @@ model AuditCheckpoint {
   createdAt     DateTime @default(now())
 
   @@index([purgedThrough])
+}
+
+/// One copy of new audit events written to Google Drive (src/audit-export.ts).
+/// Like AuditEvent and AuditCheckpoint, rows can never be changed or deleted.
+model AuditExport {
+  id               String   @id @default(uuid())
+  /// The first and last events in the copy; the next copy starts after the last.
+  firstCreatedAt   DateTime
+  throughCreatedAt DateTime
+  throughId        String
+  count            Int
+  /// hash of the last event, which the next copy's first event links to
+  lastHash         String
+  /// SHA-256 of the file as uploaded, to show the Drive copy is unaltered
+  sha256           String
+  driveFileId      String
+  fileName         String
+  createdAt        DateTime @default(now())
+
+  @@index([throughCreatedAt])
+}
+
+/// An escalation email waiting for (or done with) sending; see src/email.ts.
+/// status: PENDING -> SENDING -> SENT | FAILED (gave up)
+model EmailOutbox {
+  id            String    @id @default(uuid())
+  ticketId      String
+  ticket        Ticket    @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  to            String
+  subject       String
+  body          String
+  status        String    @default("PENDING")
+  retryCount    Int       @default(0)
+  nextAttemptAt DateTime  @default(now())
+  error         String?
+  sentAt        DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([status, nextAttemptAt])
+  @@index([ticketId])
+}
+
+/// Something people were (or are to be) told about; see src/monitor.ts. No relation to
+/// Ticket on purpose: alerts outlive tickets and are deleted after 30 days.
+model Alert {
+  id            String    @id @default(uuid())
+  /// What it is about, so it is announced once. "condition:..." = still going on.
+  key           String    @unique
+  /// SLA | QUEUE | DELIVERY | SYSTEM, or MARKER (bookkeeping, never shown)
+  kind          String
+  text          String
+  ticketId      String?
+  createdAt     DateTime  @default(now())
+  /// When it was posted to ALERT_WEBHOOK_URL
+  sentAt        DateTime?
+  nextAttemptAt DateTime  @default(now())
+
+  @@index([sentAt, nextAttemptAt])
+  @@index([createdAt])
 }
 
 /// A number that messaged the WhatsApp line without being an active registered field
