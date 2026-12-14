@@ -5,6 +5,11 @@
  * the signed Meta webhook is the only way in.
  */
 import { emailSettings } from './email-settings';
+import {
+  driveRetentionMode,
+  driveSettings,
+  exportIntervalMinutes,
+} from './google-drive';
 import { retentionSettings } from './retention';
 
 export type MessagingMode = 'simulation' | 'live';
@@ -22,7 +27,6 @@ const LIVE_REQUIRED = [
   'META_VERIFY_TOKEN',
   'META_ACCESS_TOKEN',
   'META_PHONE_NUMBER_ID',
-  'S3_BUCKET',
 ] as const;
 
 /**
@@ -47,9 +51,24 @@ export function validateConfig(env: NodeJS.ProcessEnv = process.env): {
       'KEYCLOAK_ADMIN_CLIENT_SECRET is not set: staff accounts cannot be created or reset from CaseDesk.',
     );
 
+  let drive = false;
+  try {
+    drive = Boolean(driveSettings(env));
+    driveRetentionMode(env);
+    exportIntervalMinutes(env);
+  } catch (error) {
+    problems.push((error as Error).message);
+  }
+  if (drive && env.S3_BUCKET?.trim())
+    warnings.push(
+      'Both Google Drive and S3_BUCKET are set: new attachments go to Google Drive. Files stored in the bucket earlier can no longer be opened.',
+    );
+
   const mode = messagingMode(env);
   if (mode === 'live') {
-    const missing = LIVE_REQUIRED.filter((key) => !env[key]?.trim());
+    const missing: string[] = LIVE_REQUIRED.filter((key) => !env[key]?.trim());
+    if (!drive && !env.S3_BUCKET?.trim())
+      missing.push('Google Drive (GOOGLE_DRIVE_*) or S3_BUCKET');
     if (missing.length)
       problems.push(
         `SIMULATION_ENABLED=false (live WhatsApp) requires ${missing.join(', ')}.`,

@@ -54,8 +54,13 @@ async function main() {
   try {
     switch (command) {
       case 'list': {
-        const users = await prisma.user.findMany({ orderBy: [{ active: 'desc' }, { name: 'asc' }] });
-        if (!users.length) console.log('No staff accounts yet. Run bootstrap-admin to create the first administrator.');
+        const users = await prisma.user.findMany({
+          orderBy: [{ active: 'desc' }, { name: 'asc' }],
+        });
+        if (!users.length)
+          console.log(
+            'No staff accounts yet. Run bootstrap-admin to create the first administrator.',
+          );
         else
           console.table(
             users.map((user) => ({
@@ -64,7 +69,11 @@ async function main() {
               email: user.email,
               role: user.role,
               active: user.active,
-              permissions: effectivePermissions(user.role, user.grantedPermissions, user.revokedPermissions).length,
+              permissions: effectivePermissions(
+                user.role,
+                user.grantedPermissions,
+                user.revokedPermissions,
+              ).length,
             })),
           );
         return;
@@ -72,20 +81,33 @@ async function main() {
       case 'bootstrap-admin': {
         const email = need(flags, 'email').toLowerCase();
         const name = need(flags, 'name');
-        const managers = (await prisma.user.findMany({ where: { active: true } })).filter((user) =>
-          effectivePermissions(user.role, user.grantedPermissions, user.revokedPermissions).includes('staff.manage'),
+        const managers = (
+          await prisma.user.findMany({ where: { active: true } })
+        ).filter((user) =>
+          effectivePermissions(
+            user.role,
+            user.grantedPermissions,
+            user.revokedPermissions,
+          ).includes('staff.manage'),
         );
         if (managers.length)
           throw new Error(
             `An administrator already exists (${managers.map((user) => user.email).join(', ')}). Create accounts in CaseDesk under Staff instead.`,
           );
         if (await prisma.user.findUnique({ where: { email } }))
-          throw new Error(`A CaseDesk account for ${email} already exists. Use reactivate, or pick another email.`);
+          throw new Error(
+            `A CaseDesk account for ${email} already exists. Use reactivate, or pick another email.`,
+          );
         const keycloak = new KeycloakAdmin();
         if (await keycloak.findByEmail(email))
-          throw new Error(`Keycloak already has a sign-in for ${email}. Remove it in the Keycloak admin console first, or pick another email.`);
+          throw new Error(
+            `Keycloak already has a sign-in for ${email}. Remove it in the Keycloak admin console first, or pick another email.`,
+          );
         const password = temporaryPassword();
-        const keycloakId = await keycloak.createUser(keycloakName(name, email), password);
+        const keycloakId = await keycloak.createUser(
+          keycloakName(name, email),
+          password,
+        );
         try {
           const team = await prisma.team.upsert({
             where: { name: DEFAULT_TEAM },
@@ -93,7 +115,13 @@ async function main() {
             create: { name: DEFAULT_TEAM, region: 'Zambia' },
           });
           await prisma.user.create({
-            data: { keycloakId, name, email, role: 'ADMINISTRATOR', teamId: team.id },
+            data: {
+              keycloakId,
+              name,
+              email,
+              role: 'ADMINISTRATOR',
+              teamId: team.id,
+            },
           });
         } catch (error) {
           await keycloak.deleteUser(keycloakId).catch(() => undefined);
@@ -108,15 +136,22 @@ async function main() {
         console.log(`\nCreated administrator ${name} <${email}>.`);
         console.log(`\n  Sign-in:            ${email}`);
         console.log(`  Temporary password: ${password}\n`);
-        console.log('You will be asked to choose your own password and set up an authenticator app at first sign-in.');
-        console.log('This temporary password is not stored anywhere and will not be shown again.\n');
+        console.log(
+          'You will be asked to choose your own password and set up an authenticator app at first sign-in.',
+        );
+        console.log(
+          'This temporary password is not stored anywhere and will not be shown again.\n',
+        );
         return;
       }
       case 'deactivate':
       case 'reactivate': {
         const keycloakId = need(flags, 'keycloak-id');
-        const existing = await prisma.user.findUnique({ where: { keycloakId } });
-        if (!existing) throw new Error(`No CaseDesk user with keycloak id ${keycloakId}`);
+        const existing = await prisma.user.findUnique({
+          where: { keycloakId },
+        });
+        if (!existing)
+          throw new Error(`No CaseDesk user with keycloak id ${keycloakId}`);
         const active = command === 'reactivate';
         await prisma.user.update({ where: { keycloakId }, data: { active } });
         const keycloak = new KeycloakAdmin();
@@ -124,15 +159,24 @@ async function main() {
           await keycloak.updateUser(keycloakId, { enabled: active });
           if (!active) await keycloak.logout(keycloakId).catch(() => undefined);
         }
-        await audits.recordNow(null, 'system', active ? 'STAFF_REACTIVATED' : 'STAFF_DEACTIVATED', {
-          staffId: keycloakId,
-          via: 'cli',
-        });
-        console.log(`${existing.name} is now ${active ? 'active' : 'deactivated'}.`);
+        await audits.recordNow(
+          null,
+          'system',
+          active ? 'STAFF_REACTIVATED' : 'STAFF_DEACTIVATED',
+          {
+            staffId: keycloakId,
+            via: 'cli',
+          },
+        );
+        console.log(
+          `${existing.name} is now ${active ? 'active' : 'deactivated'}.`,
+        );
         return;
       }
       default:
-        throw new Error('Usage: npm run staff -- list | bootstrap-admin | deactivate | reactivate (see src/cli/staff.ts)');
+        throw new Error(
+          'Usage: npm run staff -- list | bootstrap-admin | deactivate | reactivate (see src/cli/staff.ts)',
+        );
     }
   } finally {
     await prisma.$disconnect();

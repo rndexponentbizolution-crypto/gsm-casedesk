@@ -22,6 +22,7 @@ import {
   RUTH,
   seedFixtures,
   SUP,
+  unlockAudit,
 } from './test-fixtures.jest';
 
 // These tests wipe ticket data between tests, so they run only against the
@@ -53,8 +54,7 @@ describe('AppController', () => {
     });
     return routed.ticketId!;
   };
-  const get = async (id: string) =>
-    (await service.ticket(SUP, id))!;
+  const get = async (id: string) => (await service.ticket(SUP, id))!;
 
   beforeAll(async () => {
     module = await Test.createTestingModule({
@@ -79,6 +79,7 @@ describe('AppController', () => {
 
   beforeEach(async () => {
     await prisma.$transaction([
+      unlockAudit(prisma),
       prisma.auditEvent.deleteMany(),
       prisma.ticketStatusHistory.deleteMany(),
       prisma.ticketAssignment.deleteMany(),
@@ -310,8 +311,7 @@ describe('AppController', () => {
     it('revokes back-office access after reassignment', async () => {
       const id = await openPinReset();
       const previous = (await get(id)).assignedUserId!;
-      const target =
-        previous === AGENT_1.id ? AGENT_2.id : AGENT_1.id;
+      const target = previous === AGENT_1.id ? AGENT_2.id : AGENT_1.id;
       await api.reassign(SUP, id, { userId: target });
       expect(await service.ticket(BACK_OFFICE[previous], id)).toBeNull();
       expect(await service.ticket(BACK_OFFICE[target], id)).not.toBeNull();
@@ -361,10 +361,13 @@ describe('AppController', () => {
     });
 
     const routedAt = (ticketId: string, ago: number) =>
-      prisma.auditEvent.updateMany({
-        where: { ticketId, eventType: 'PIN_RESET_ROUTED' },
-        data: { createdAt: new Date(Date.now() - ago) },
-      });
+      prisma.$transaction([
+        unlockAudit(prisma),
+        prisma.auditEvent.updateMany({
+          where: { ticketId, eventType: 'PIN_RESET_ROUTED' },
+          data: { createdAt: new Date(Date.now() - ago) },
+        }),
+      ]);
     const MINUTE = 60_000;
 
     it('judges PIN resets on their original deadline, untouched ones included', async () => {

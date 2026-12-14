@@ -26,7 +26,8 @@
     "staff": "ts-node --transpile-only src/cli/staff.ts",
     "email:test": "ts-node --transpile-only src/cli/email-test.ts",
     "audit:verify": "ts-node --transpile-only src/cli/audit-verify.ts",
-    "retention": "ts-node --transpile-only src/cli/retention.ts"
+    "retention": "ts-node --transpile-only src/cli/retention.ts",
+    "drive:connect": "ts-node --transpile-only src/cli/drive-connect.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1175.0",

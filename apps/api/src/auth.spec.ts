@@ -100,7 +100,9 @@ describe('effectivePermissions', () => {
     expect(ROLE_DEFAULTS.SUPERVISOR).not.toContain('staff.manage');
   });
   it('ignores unknown permission names', () => {
-    expect(effectivePermissions('BACK_OFFICE', ['root', 'staff.manage!'])).toEqual(['tickets.reply']);
+    expect(
+      effectivePermissions('BACK_OFFICE', ['root', 'staff.manage!']),
+    ).toEqual(['tickets.reply']);
   });
 });
 
@@ -125,9 +127,9 @@ describe('AuthGuard', () => {
         'x-demo-user': 'agent',
         'x-demo-role': 'ADMINISTRATOR',
       });
-      await expect(new AuthGuard(reflector, prisma, tokens).canActivate(ctx)).rejects.toBeInstanceOf(
-        UnauthorizedException,
-      );
+      await expect(
+        new AuthGuard(reflector, prisma, tokens).canActivate(ctx),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
     } finally {
       process.env.AUTH_MODE = saved;
     }
@@ -165,7 +167,9 @@ describe('AuthGuard', () => {
   });
 
   it('applies revoked permissions', async () => {
-    const { ctx, req } = contextFor({ authorization: 'Bearer valid:restricted-supervisor' });
+    const { ctx, req } = contextFor({
+      authorization: 'Bearer valid:restricted-supervisor',
+    });
     await g.canActivate(ctx);
     const permissions = (req.actor as { permissions: string[] }).permissions;
     expect(permissions).toContain('reports.view');

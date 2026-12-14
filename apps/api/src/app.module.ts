@@ -8,7 +8,9 @@ import { AppController } from './app.controller';
 import { EmailController, EmailService, Mailer } from './email';
 import { KeycloakAdmin } from './keycloak-admin';
 import { AppService } from './app.service';
+import { AuditExportService } from './audit-export';
 import { AuditService } from './audit.service';
+import { DriveFilingService } from './drive-filing';
 import { AuthGuard, TokenVerifier } from './auth';
 import { MessagingController } from './messaging.controller';
 import { MessagingService } from './messaging.service';
@@ -34,7 +36,13 @@ import { MetaClient } from './whatsapp';
       },
     ]),
   ],
-  controllers: [AppController, AdminController, MessagingController, MonitorController, EmailController],
+  controllers: [
+    AppController,
+    AdminController,
+    MessagingController,
+    MonitorController,
+    EmailController,
+  ],
   providers: [
     AdminService,
     AppService,
@@ -42,6 +50,8 @@ import { MetaClient } from './whatsapp';
     KeycloakAdmin,
     Mailer,
     AuditService,
+    AuditExportService,
+    DriveFilingService,
     MessagingService,
     MonitorService,
     PrismaService,

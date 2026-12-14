@@ -5,7 +5,7 @@ What has to be true before GSM CaseDesk handles real field agents and customer d
 > **Gate:** per [SECURITY.md](../SECURITY.md), no live customer data until MTN's security, privacy and compliance stakeholders have approved the deployment. Start that conversation first; it takes longest.
 
 ## 1. Decisions (you)
-- **Hosting region and providers.** The web app is on Vercel and the API on Render today. Confirm with MTN where customer data (database, attachments, backups, logs) may live, and pick providers in that region.
+- **Hosting region and providers.** The hosted setup is Vercel (web), Railway (API, Keycloak), Supabase (database) and Google Drive (attachments, audit log copies): [HOSTED.md](HOSTED.md). Confirm with MTN where customer data (database, attachments, backups, logs) may live, and pick providers and regions accordingly. A personal Google account cannot choose where Drive data is stored.
 - **Retention periods** for closed tickets (with their messages and attachments) and for audit events. CaseDesk keeps everything until the `RETENTION_*` settings in step 4 are set.
 - **Who administers** Keycloak, the database, storage and the Meta app.
 
@@ -13,7 +13,7 @@ What has to be true before GSM CaseDesk handles real field agents and customer d
 | Service | Requirement | CaseDesk setting |
 | --- | --- | --- |
 | PostgreSQL 16+ | Managed, private network, TLS, **daily backups with point-in-time restore**, restore tested | `DATABASE_URL` (add `?sslmode=require`) |
-| Object storage (S3 API) | Private bucket, encryption at rest, versioning on, lifecycle rule for the retention period, credentials limited to this bucket | `S3_ENDPOINT` (omit for AWS), `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_FORCE_PATH_STYLE=false` for AWS, `S3_SSE=AES256` if the provider needs the header |
+| Google Drive **or** object storage | Drive: [GOOGLE_DRIVE.md](GOOGLE_DRIVE.md) (`GOOGLE_DRIVE_*`). Otherwise an S3 API: private bucket, encryption at rest, versioning on, lifecycle rule for the retention period, credentials limited to this bucket | `S3_ENDPOINT` (omit for AWS), `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_FORCE_PATH_STYLE=false` for AWS, `S3_SSE=AES256` if the provider needs the header |
 | ClamAV (clamd) | Reachable only from the API, e.g. the `clamav/clamav` image as a private service | `CLAMAV_HOST`, `CLAMAV_PORT` |
 | Keycloak 26 | `start` (not `start-dev`) with its own PostgreSQL, TLS, a fixed hostname | see step 3 |
 
@@ -30,7 +30,7 @@ Without `CLAMAV_HOST`, attachments are stored and served as `NOT_SCANNED` and th
 3. Everyone else is added in CaseDesk under **Staff & access**: it creates their Keycloak sign-in, shows a one-time password to hand over privately, and sets their role and individual permissions. Deactivating someone disables their sign-in immediately. Every change is audited.
 
 ## 4. API environment
-Required: `NODE_ENV=production`, `DATABASE_URL`, `KEYCLOAK_URL`, `KEYCLOAK_REALM`, `KEYCLOAK_AUDIENCE`, `KEYCLOAK_ADMIN_CLIENT_SECRET`, `WEB_ORIGIN` (the web URL, for CORS), the `S3_*` settings, `CLAMAV_HOST`.
+Required: `NODE_ENV=production`, `DATABASE_URL`, `KEYCLOAK_URL`, `KEYCLOAK_REALM`, `KEYCLOAK_AUDIENCE`, `KEYCLOAK_ADMIN_CLIENT_SECRET`, `WEB_ORIGIN` (the web URL, for CORS), the `GOOGLE_DRIVE_*` settings (or `S3_*`), `CLAMAV_HOST`.
 Live WhatsApp additionally: `SIMULATION_ENABLED=false`, `META_APP_SECRET`, `META_VERIFY_TOKEN`, `META_ACCESS_TOKEN`, `META_PHONE_NUMBER_ID`, `META_GRAPH_VERSION`, and `META_WABA_ID` (the WhatsApp Business Account id, for message templates; the API starts without it but warns).
 Optional: `KEYCLOAK_ISSUER` (if the API reaches Keycloak on a different URL than browsers), `RATE_LIMIT_PER_MINUTE` (default 300 per client IP), `TRUST_PROXY` (default 1 hop in production), `SWAGGER_ENABLED=true` (API docs are off in production by default), `WORKERS_ENABLED=false` (to run an API instance that serves requests but does not send/process messages, hand out waiting tickets or run the retention job).
 
@@ -39,9 +39,9 @@ Allowlist: `UNREGISTERED_BLOCK_AFTER` (default 3 messages before an unknown numb
 Escalation email: `EMAIL_ENABLED=true`, `SMTP_USER`, `SMTP_PASSWORD`; optional `SMTP_HOST` (default Gmail), `SMTP_PORT` (default 465), `EMAIL_FROM`, `ESCALATION_EMAIL_TO` (default the GSM back office address). For Gmail: use an account made for this, turn on 2-Step Verification, create an app password, and put it in the platform's secret store. Then send yourself a test: `node dist/cli/email-test.js --to you@example.com`. When staff send an escalation response, CaseDesk emails the reference, reason, deadline, needed documents, field agent name and store, the last 4 digits of numbers, and a link. It never sends files or NRC numbers. Failed emails are retried for about 45 minutes, then shown under **Operations**. An email interrupted mid-send can arrive twice. Changing a ticket's status to Escalated by hand sends nothing.
 
 Retention, in days; unset keeps everything. The API applies them once a day (and a minute after starting):
-- `RETENTION_TICKET_DAYS`: CLOSED tickets are deleted this long after closing, with their messages, attachments and stored files, assignments and status history. Tickets with a message still in the outbox (pending, failed or unconfirmed) wait until that is settled, and the ticket holding the highest reference is kept so numbers are never reused. Each batch is recorded in the audit log by reference. A ticket's audit events are kept (they follow `RETENTION_AUDIT_DAYS`).
+- `RETENTION_TICKET_DAYS`: CLOSED tickets are deleted this long after closing, with their messages, attachments and stored files, assignments and status history. With Google Drive, the files are moved to its `Retention archive` folder for a person to delete (or deleted, with `DRIVE_RETENTION_MODE=delete`). Tickets with a message still in the outbox (pending, failed or unconfirmed) wait until that is settled, and the ticket holding the highest reference is kept so numbers are never reused. Each batch is recorded in the audit log by reference. A ticket's audit events are kept (they follow `RETENTION_AUDIT_DAYS`).
 - `RETENTION_DELIVERY_DAYS`: raw WhatsApp traffic, i.e. processed/ignored inbound webhook events and sent/dismissed outbox entries, which hold copies of message text. Defaults to `RETENTION_TICKET_DAYS`.
-- `RETENTION_AUDIT_DAYS`: the oldest audit events. A checkpoint keeps the hash chain verifiable, and the deletion itself is an audit event. Set it at least as long as the ticket period (the API warns otherwise).
+- `RETENTION_AUDIT_DAYS`: the oldest audit events. A checkpoint keeps the hash chain verifiable, and the deletion itself is an audit event. With Google Drive, an event is only deleted once it has been copied there. Set it at least as long as the ticket period (the API warns otherwise).
 
 Preview before enabling: `node dist/cli/retention.js --dry-run` in the API container (`npm run retention -- --dry-run` locally) prints what would be deleted. Without the flag it runs one pass immediately. Set the bucket's lifecycle rule a little longer than `RETENTION_TICKET_DAYS` as a backstop for any file the job could not delete.
 

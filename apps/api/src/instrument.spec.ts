@@ -3,10 +3,12 @@ import { maskNumbers, reportError, scrubEvent } from './instrument';
 
 describe('error tracking', () => {
   it('masks phone numbers', () => {
-    expect(maskNumbers('Could not send to +260971234567 or 260 97 123 4567')).toBe(
-      'Could not send to [number] or [number]',
+    expect(
+      maskNumbers('Could not send to +260971234567 or 260 97 123 4567'),
+    ).toBe('Could not send to [number] or [number]');
+    expect(maskNumbers('Meta API 500 after 3 attempts')).toBe(
+      'Meta API 500 after 3 attempts',
     );
-    expect(maskNumbers('Meta API 500 after 3 attempts')).toBe('Meta API 500 after 3 attempts');
     expect(maskNumbers('closed 2026-12-01')).toBe('closed 2026-12-01');
   });
 
@@ -24,9 +26,11 @@ describe('error tracking', () => {
       },
       exception: { values: [{ type: 'Error', value: 'blocked 260971234567' }] },
       breadcrumbs: [{ message: 'sent to +260971234567' }],
-    } as ErrorEvent);
+    });
     expect(event.user).toBeUndefined();
-    expect(event.request).toEqual({ url: 'https://api.example/api/x?phone=[number]' });
+    expect(event.request).toEqual({
+      url: 'https://api.example/api/x?phone=[number]',
+    });
     expect(event.message).toBe('failed for [number]');
     expect(event.exception?.values?.[0].value).toBe('blocked [number]');
     expect(event.breadcrumbs?.[0].message).toBe('sent to [number]');

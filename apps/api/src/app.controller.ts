@@ -13,7 +13,11 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { type CaseExpectation, AppService, MAX_MEDIA_BYTES } from './app.service';
+import {
+  type CaseExpectation,
+  AppService,
+  MAX_MEDIA_BYTES,
+} from './app.service';
 import { type Actor, CurrentActor, Public } from './auth';
 import { messagingMode } from './config';
 import { TemplatesService } from './templates';
@@ -215,12 +219,7 @@ export class AppController {
     @Param('id') id: string,
     @Body() body: { status: string; expectedStatus?: string },
   ) {
-    return this.app.changeStatus(
-      actor,
-      id,
-      body.status,
-      body.expectedStatus,
-    );
+    return this.app.changeStatus(actor, id, body.status, body.expectedStatus);
   }
 
   @Get('api/reports')

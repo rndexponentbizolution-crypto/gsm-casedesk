@@ -66,7 +66,8 @@ const optionalText = (value: unknown, max = 120) =>
     : String(value).trim().slice(0, max);
 const permissionList = (value: unknown, field: string): Permission[] => {
   if (value === undefined) return [];
-  if (!Array.isArray(value)) throw new BadRequestException(`${field} must be a list`);
+  if (!Array.isArray(value))
+    throw new BadRequestException(`${field} must be a list`);
   const unknown = value.filter((item) => !isPermission(item));
   if (unknown.length)
     throw new BadRequestException(`Unknown permission: ${unknown.join(', ')}`);
@@ -115,7 +116,10 @@ export class AdminService {
   catalog(actor: Access) {
     requirePermission(actor, 'staff.manage');
     return {
-      permissions: ALL_PERMISSIONS.map((key) => ({ key, description: PERMISSIONS[key] })),
+      permissions: ALL_PERMISSIONS.map((key) => ({
+        key,
+        description: PERMISSIONS[key],
+      })),
       roles: ROLES.map((key) => ({ key, defaults: ROLE_DEFAULTS[key] })),
       accountManagement: this.keycloak.configured,
     };
@@ -133,7 +137,11 @@ export class AdminService {
       capacity: user.capacity,
       grantedPermissions: user.grantedPermissions,
       revokedPermissions: user.revokedPermissions,
-      permissions: effectivePermissions(user.role, user.grantedPermissions, user.revokedPermissions),
+      permissions: effectivePermissions(
+        user.role,
+        user.grantedPermissions,
+        user.revokedPermissions,
+      ),
       createdAt: user.createdAt.toISOString(),
     };
   }
@@ -156,7 +164,11 @@ export class AdminService {
     return after.filter(
       (user) =>
         user.active &&
-        effectivePermissions(user.role, user.grantedPermissions, user.revokedPermissions).includes('staff.manage'),
+        effectivePermissions(
+          user.role,
+          user.grantedPermissions,
+          user.revokedPermissions,
+        ).includes('staff.manage'),
     ).length;
   }
 
@@ -167,18 +179,31 @@ export class AdminService {
     const email = text(input.email, 'Email', 254).toLowerCase();
     if (!EMAIL.test(email)) throw new BadRequestException('Email is not valid');
     const userRole = role(input.role);
-    const granted = permissionList(input.grantedPermissions, 'grantedPermissions');
-    const revoked = permissionList(input.revokedPermissions, 'revokedPermissions');
+    const granted = permissionList(
+      input.grantedPermissions,
+      'grantedPermissions',
+    );
+    const revoked = permissionList(
+      input.revokedPermissions,
+      'revokedPermissions',
+    );
     if (await this.prisma.user.findUnique({ where: { email } }))
-      throw new ConflictException('Someone with that email already has an account');
+      throw new ConflictException(
+        'Someone with that email already has an account',
+      );
 
     const password = temporaryPassword();
     let keycloakId: string;
     try {
-      keycloakId = await this.keycloak.createUser(keycloakName(name, email), password);
+      keycloakId = await this.keycloak.createUser(
+        keycloakName(name, email),
+        password,
+      );
     } catch (error) {
       if (error instanceof KeycloakError && error.status === 409)
-        throw new ConflictException('A sign-in account with that email already exists in Keycloak');
+        throw new ConflictException(
+          'A sign-in account with that email already exists in Keycloak',
+        );
       throw error;
     }
     try {
@@ -216,7 +241,9 @@ export class AdminService {
 
   async updateStaff(actor: Access, keycloakId: string, input: StaffInput) {
     requirePermission(actor, 'staff.manage');
-    const existing = await this.prisma.user.findUnique({ where: { keycloakId } });
+    const existing = await this.prisma.user.findUnique({
+      where: { keycloakId },
+    });
     if (!existing) throw new NotFoundException('Staff member not found');
 
     const data: Partial<
@@ -235,53 +262,95 @@ export class AdminService {
     if (input.name !== undefined) data.name = text(input.name, 'Name');
     if (input.email !== undefined) {
       const email = text(input.email, 'Email', 254).toLowerCase();
-      if (!EMAIL.test(email)) throw new BadRequestException('Email is not valid');
-      if (email !== existing.email && (await this.prisma.user.findUnique({ where: { email } })))
-        throw new ConflictException('Someone with that email already has an account');
+      if (!EMAIL.test(email))
+        throw new BadRequestException('Email is not valid');
+      if (
+        email !== existing.email &&
+        (await this.prisma.user.findUnique({ where: { email } }))
+      )
+        throw new ConflictException(
+          'Someone with that email already has an account',
+        );
       data.email = email;
     }
     if (input.role !== undefined) data.role = role(input.role);
     if (input.grantedPermissions !== undefined)
-      data.grantedPermissions = permissionList(input.grantedPermissions, 'grantedPermissions');
+      data.grantedPermissions = permissionList(
+        input.grantedPermissions,
+        'grantedPermissions',
+      );
     if (input.revokedPermissions !== undefined)
-      data.revokedPermissions = permissionList(input.revokedPermissions, 'revokedPermissions');
+      data.revokedPermissions = permissionList(
+        input.revokedPermissions,
+        'revokedPermissions',
+      );
     if (input.active !== undefined) data.active = Boolean(input.active);
-    if (input.availability !== undefined) data.availability = Boolean(input.availability);
+    if (input.availability !== undefined)
+      data.availability = Boolean(input.availability);
     if (input.capacity !== undefined) {
       const capacity = Number(input.capacity);
       if (!Number.isInteger(capacity) || capacity < 0 || capacity > 500)
-        throw new BadRequestException('Capacity must be a whole number from 0 to 500');
+        throw new BadRequestException(
+          'Capacity must be a whole number from 0 to 500',
+        );
       data.capacity = capacity;
     }
 
     // Never leave CaseDesk with nobody able to manage staff, and never let someone
     // lock themselves out by accident.
-    const touchesAccess = ['role', 'grantedPermissions', 'revokedPermissions', 'active'].some((key) => key in data);
+    const touchesAccess = [
+      'role',
+      'grantedPermissions',
+      'revokedPermissions',
+      'active',
+    ].some((key) => key in data);
     if (touchesAccess) {
-      const after = { ...existing, ...data } as User;
-      const stillManager = after.active &&
-        effectivePermissions(after.role, after.grantedPermissions, after.revokedPermissions).includes('staff.manage');
+      const after = { ...existing, ...data };
+      const stillManager =
+        after.active &&
+        effectivePermissions(
+          after.role,
+          after.grantedPermissions,
+          after.revokedPermissions,
+        ).includes('staff.manage');
       if (keycloakId === actor.id && !stillManager)
         throw new BadRequestException(
           "You can't remove your own access to staff management or deactivate yourself. Ask another administrator.",
         );
-      if ((await this.managersAfter(keycloakId, data as Partial<User>)) === 0)
-        throw new BadRequestException('At least one active person must be able to manage staff');
+      if ((await this.managersAfter(keycloakId, data)) === 0)
+        throw new BadRequestException(
+          'At least one active person must be able to manage staff',
+        );
     }
 
     // Keep Keycloak in step: name, email, and whether they can sign in at all.
     const keycloakChanges: Parameters<KeycloakAdmin['updateUser']>[1] = {};
     if (data.name || data.email)
-      Object.assign(keycloakChanges, keycloakName((data.name as string) ?? existing.name, (data.email as string) ?? existing.email));
-    if (data.active !== undefined && data.active !== existing.active) keycloakChanges.enabled = data.active as boolean;
+      Object.assign(
+        keycloakChanges,
+        keycloakName(
+          (data.name as string) ?? existing.name,
+          (data.email as string) ?? existing.email,
+        ),
+      );
+    if (data.active !== undefined && data.active !== existing.active)
+      keycloakChanges.enabled = data.active;
     if (Object.keys(keycloakChanges).length) {
       await this.keycloak.updateUser(keycloakId, keycloakChanges);
-      if (keycloakChanges.enabled === false) await this.keycloak.logout(keycloakId).catch(() => undefined);
+      if (keycloakChanges.enabled === false)
+        await this.keycloak.logout(keycloakId).catch(() => undefined);
     }
 
-    const user = await this.prisma.user.update({ where: { keycloakId }, data, include: { team: true } });
+    const user = await this.prisma.user.update({
+      where: { keycloakId },
+      data,
+      include: { team: true },
+    });
     const changed = Object.fromEntries(
-      Object.entries(data).map(([key, value]) => [key, { from: existing[key as keyof User] ?? null, to: value }]),
+      Object.entries(data).map(([key, value]) => [
+        key,
+        { from: existing[key as keyof User] ?? null, to: value },
+      ]),
     );
     const type =
       data.active === false && existing.active
@@ -289,7 +358,10 @@ export class AdminService {
         : data.active === true && !existing.active
           ? 'STAFF_REACTIVATED'
           : 'STAFF_UPDATED';
-    await this.audits.recordNow(null, actor.id, type, { staffId: keycloakId, changed });
+    await this.audits.recordNow(null, actor.id, type, {
+      staffId: keycloakId,
+      changed,
+    });
     // If they can no longer work tickets, theirs go back in the queue; then hand waiting
     // tickets out (this person may have become available). If this fails, the routing
     // sweep does it shortly: the account change itself has been made.
@@ -301,7 +373,9 @@ export class AdminService {
   // ---------- your own availability ----------
 
   async availability(actor: Access) {
-    const user = await this.prisma.user.findUniqueOrThrow({ where: { keycloakId: actor.id } });
+    const user = await this.prisma.user.findUniqueOrThrow({
+      where: { keycloakId: actor.id },
+    });
     return { available: user.availability };
   }
 
@@ -315,10 +389,15 @@ export class AdminService {
       data: { availability: available },
     });
     if (count)
-      await this.audits.recordNow(null, actor.id, 'STAFF_AVAILABILITY_CHANGED', {
-        staffId: actor.id,
-        available,
-      });
+      await this.audits.recordNow(
+        null,
+        actor.id,
+        'STAFF_AVAILABILITY_CHANGED',
+        {
+          staffId: actor.id,
+          available,
+        },
+      );
     if (available) await this.routing.sweep();
     return { available };
   }
@@ -330,25 +409,35 @@ export class AdminService {
   async resetAuthenticator(actor: Access, keycloakId: string) {
     requirePermission(actor, 'staff.manage');
     if (keycloakId === actor.id)
-      throw new BadRequestException("You can't reset your own authenticator. Ask another administrator.");
-    const existing = await this.prisma.user.findUnique({ where: { keycloakId } });
+      throw new BadRequestException(
+        "You can't reset your own authenticator. Ask another administrator.",
+      );
+    const existing = await this.prisma.user.findUnique({
+      where: { keycloakId },
+    });
     if (!existing) throw new NotFoundException('Staff member not found');
     const password = temporaryPassword();
     await this.keycloak.resetPassword(keycloakId, password);
     await this.keycloak.resetAuthenticator(keycloakId);
     await this.keycloak.logout(keycloakId).catch(() => undefined);
-    await this.audits.recordNow(null, actor.id, 'STAFF_AUTHENTICATOR_RESET', { staffId: keycloakId });
+    await this.audits.recordNow(null, actor.id, 'STAFF_AUTHENTICATOR_RESET', {
+      staffId: keycloakId,
+    });
     return { temporaryPassword: password };
   }
 
   async resetPassword(actor: Access, keycloakId: string) {
     requirePermission(actor, 'staff.manage');
-    const existing = await this.prisma.user.findUnique({ where: { keycloakId } });
+    const existing = await this.prisma.user.findUnique({
+      where: { keycloakId },
+    });
     if (!existing) throw new NotFoundException('Staff member not found');
     const password = temporaryPassword();
     await this.keycloak.resetPassword(keycloakId, password);
     await this.keycloak.logout(keycloakId).catch(() => undefined);
-    await this.audits.recordNow(null, actor.id, 'STAFF_PASSWORD_RESET', { staffId: keycloakId });
+    await this.audits.recordNow(null, actor.id, 'STAFF_PASSWORD_RESET', {
+      staffId: keycloakId,
+    });
     return { temporaryPassword: password };
   }
 
@@ -374,7 +463,9 @@ export class AdminService {
     requirePermission(actor, 'field_agents.manage');
     const phone = normalisePhone(input.phone);
     if (await this.prisma.fieldAgent.findUnique({ where: { phone } }))
-      throw new ConflictException('A field agent with that phone number already exists');
+      throw new ConflictException(
+        'A field agent with that phone number already exists',
+      );
     const agent = await this.prisma.fieldAgent.create({
       data: {
         name: text(input.name, 'Name'),
@@ -385,7 +476,10 @@ export class AdminService {
         shopType: optionalText(input.shopType, 60),
       },
     });
-    await this.audits.recordNow(null, actor.id, 'FIELD_AGENT_ADDED', { fieldAgentId: agent.id, phone });
+    await this.audits.recordNow(null, actor.id, 'FIELD_AGENT_ADDED', {
+      fieldAgentId: agent.id,
+      phone,
+    });
     const warning = await this.allow(phone);
     return warning ? { ...agent, warning } : agent;
   }
@@ -400,19 +494,28 @@ export class AdminService {
       const phone = normalisePhone(input.phone);
       if (phone !== existing.phone) {
         if (await this.prisma.fieldAgent.findUnique({ where: { phone } }))
-          throw new ConflictException('A field agent with that phone number already exists');
+          throw new ConflictException(
+            'A field agent with that phone number already exists',
+          );
         // Past conversations are tied to the old number; changing it would orphan them.
-        if (await this.prisma.whatsAppContact.findUnique({ where: { phone: existing.phone } }))
+        if (
+          await this.prisma.whatsAppContact.findUnique({
+            where: { phone: existing.phone },
+          })
+        )
           throw new BadRequestException(
             'This agent already has WhatsApp conversations on their current number. Deactivate them and add the new number as a new agent.',
           );
         data.phone = phone;
       }
     }
-    if (input.employeeId !== undefined) data.employeeId = optionalText(input.employeeId, 40);
+    if (input.employeeId !== undefined)
+      data.employeeId = optionalText(input.employeeId, 40);
     if (input.region !== undefined) data.region = optionalText(input.region);
-    if (input.storeName !== undefined) data.storeName = optionalText(input.storeName);
-    if (input.shopType !== undefined) data.shopType = optionalText(input.shopType, 60);
+    if (input.storeName !== undefined)
+      data.storeName = optionalText(input.storeName);
+    if (input.shopType !== undefined)
+      data.shopType = optionalText(input.shopType, 60);
     if (input.active !== undefined) data.active = Boolean(input.active);
     const agent = await this.prisma.fieldAgent.update({ where: { id }, data });
     await this.audits.recordNow(null, actor.id, 'FIELD_AGENT_UPDATED', {
@@ -438,9 +541,14 @@ export class AdminService {
     requirePermission(actor, 'field_agents.manage');
     const countryCode =
       process.env.DEFAULT_COUNTRY_CODE?.trim().replace(/^\+/, '') ?? '260';
-    const { rows, problems, tooMany } = readAllowlistCsv(csv, countryCode || null);
+    const { rows, problems, tooMany } = readAllowlistCsv(
+      csv,
+      countryCode || null,
+    );
     if (tooMany)
-      throw new BadRequestException('The file has more than 10,000 rows; split it into smaller files.');
+      throw new BadRequestException(
+        'The file has more than 10,000 rows; split it into smaller files.',
+      );
     if (!rows.length)
       throw new BadRequestException(
         problems.length
@@ -450,11 +558,18 @@ export class AdminService {
 
     const existing = await this.prisma.fieldAgent.findMany();
     const byPhone = new Map(existing.map((agent) => [agent.phone, agent]));
-    const fields = ['name', 'employeeId', 'region', 'storeName', 'shopType'] as const;
+    const fields = [
+      'name',
+      'employeeId',
+      'region',
+      'storeName',
+      'shopType',
+    ] as const;
 
     const added: typeof rows = [];
     const reactivated: string[] = [];
-    const updated: Array<{ id: string; data: Prisma.FieldAgentUpdateInput }> = [];
+    const updated: Array<{ id: string; data: Prisma.FieldAgentUpdateInput }> =
+      [];
     let unchanged = 0;
     for (const row of rows) {
       const agent = byPhone.get(row.phone);
@@ -485,7 +600,9 @@ export class AdminService {
       updated: updated.length - reactivated.length,
       unchanged,
       deactivated: toDeactivate.length,
-      deactivatedAgents: toDeactivate.slice(0, 50).map((agent) => ({ name: agent.name, phone: agent.phone })),
+      deactivatedAgents: toDeactivate
+        .slice(0, 50)
+        .map((agent) => ({ name: agent.name, phone: agent.phone })),
       problems: problems.slice(0, 200),
       problemCount: problems.length,
       warnings: [] as string[],
@@ -527,7 +644,9 @@ export class AdminService {
 
     // Newly allowed numbers lose any warnings and blocks.
     const flagged = await this.prisma.unregisteredSender.findMany({
-      where: { phone: { in: [...added.map((row) => row.phone), ...reactivated] } },
+      where: {
+        phone: { in: [...added.map((row) => row.phone), ...reactivated] },
+      },
       select: { phone: true },
     });
     for (const { phone } of flagged) {

@@ -43,5 +43,9 @@ Staff sign in through Keycloak only. An administrator manages accounts under **S
 ## WhatsApp
 Until live WhatsApp is connected (`SIMULATION_ENABLED=true`, the default), replies are recorded but not sent and no messages come in. Live delivery through Meta's WhatsApp Cloud API is built in and switches on with `SIMULATION_ENABLED=false` plus the Meta credentials.
 
+## Files and the audit log in Google Drive
+With `GOOGLE_DRIVE_*` set, attachments are stored in a Google account's Drive, filed as `CaseDesk/<year>/<month>/<ticket>/`, and the audit log is copied there every hour. Files of tickets removed by retention move to a `Retention archive` folder for you to delete. The audit tables are append-only in the database itself. See [docs/GOOGLE_DRIVE.md](docs/GOOGLE_DRIVE.md).
+
 ## Going to production
-[docs/PRODUCTION.md](docs/PRODUCTION.md) is the go-live runbook: infrastructure, Keycloak, Meta setup, monitoring, and the approvals needed first.
+- [docs/HOSTED.md](docs/HOSTED.md): step by step on Vercel (web), Railway (API and Keycloak), Supabase (database) and Google Drive (files).
+- [docs/PRODUCTION.md](docs/PRODUCTION.md): the go-live runbook: Keycloak, Meta setup, monitoring, and the approvals needed before real customer data.

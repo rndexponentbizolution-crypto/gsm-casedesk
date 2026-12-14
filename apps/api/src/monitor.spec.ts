@@ -11,6 +11,7 @@ import {
   JOSEPH,
   seedFixtures,
   SUP,
+  unlockAudit,
 } from './test-fixtures.jest';
 import { MetaClient, MetaError } from './whatsapp';
 
@@ -47,6 +48,7 @@ describe('Monitoring', () => {
 
   const wipe = () =>
     prisma.$transaction([
+      unlockAudit(prisma),
       prisma.alert.deleteMany(),
       prisma.auditEvent.deleteMany(),
       prisma.auditCheckpoint.deleteMany(),
@@ -123,7 +125,9 @@ describe('Monitoring', () => {
         queryType: 'PIN_RESET',
         status: data.status ?? 'ASSIGNED',
         slaDueAt:
-          data.dueInMs === undefined ? null : new Date(Date.now() + data.dueInMs),
+          data.dueInMs === undefined
+            ? null
+            : new Date(Date.now() + data.dueInMs),
         assignments: user
           ? { create: { userId: user.id, reason: 'TEST' } }
           : undefined,
@@ -204,7 +208,9 @@ describe('Monitoring', () => {
     expect(posts[0]).toContain(
       `A WhatsApp message on ${item.reference} was not delivered`,
     );
-    expect(posts[0]).toContain('incoming WhatsApp message could not be processed');
+    expect(posts[0]).toContain(
+      'incoming WhatsApp message could not be processed',
+    );
     await prisma.outboundMessageOutbox.update({
       where: { id: row.id },
       data: { status: 'FAILED', error: 'again' },
@@ -266,10 +272,13 @@ describe('Monitoring', () => {
     await monitor.auditDaily();
     await monitor.deliver();
     expect(posts).toEqual([]);
-    await prisma.auditEvent.updateMany({
-      where: { eventType: 'TEST_ONE' },
-      data: { eventType: 'TAMPERED' },
-    });
+    await prisma.$transaction([
+      unlockAudit(prisma),
+      prisma.auditEvent.updateMany({
+        where: { eventType: 'TEST_ONE' },
+        data: { eventType: 'TAMPERED' },
+      }),
+    ]);
     await monitor.auditDaily(); // already done today
     expect(await prisma.alert.count({ where: { kind: 'SYSTEM' } })).toBe(0);
     await monitor.auditDaily(later(24 * 60 * MINUTE));

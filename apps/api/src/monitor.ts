@@ -181,7 +181,11 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
       data: { key: `closed:${condition}:${now.getTime()}` },
     });
     if (count)
-      await this.raise(`recovered:${condition}:${now.getTime()}`, 'SYSTEM', text);
+      await this.raise(
+        `recovered:${condition}:${now.getTime()}`,
+        'SYSTEM',
+        text,
+      );
   }
 
   // ---------- checks ----------
@@ -217,7 +221,9 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
         ? ` (${QUERY_TYPES[ticket.queryType].label})`
         : '';
       const holder = ticket.assignments[0]?.user.name;
-      const who = holder ? `assigned to ${plain(holder)}` : 'not assigned to anyone';
+      const who = holder
+        ? `assigned to ${plain(holder)}`
+        : 'not assigned to anyone';
       await this.raise(
         `sla-${missed ? 'missed' : 'soon'}:${ticket.id}:${due.getTime()}`,
         'SLA',
@@ -329,7 +335,11 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
         'Escalation emails are not going out; CaseDesk keeps trying. Check the mail account.',
       );
     else
-      await this.close('email', 'Escalation emails are no longer held up.', now);
+      await this.close(
+        'email',
+        'Escalation emails are no longer held up.',
+        now,
+      );
   }
 
   async checkBacklog(now: Date) {
@@ -465,9 +475,7 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
           `• ${alert.text}${alert.ticketId ? ` ${web}/tickets/all?ticket=${alert.ticketId}` : ''}`,
       );
     if (sorted.length > MAX_LINES)
-      lines.push(
-        `…and ${sorted.length - MAX_LINES} more: ${web}/operations`,
-      );
+      lines.push(`…and ${sorted.length - MAX_LINES} more: ${web}/operations`);
     const sent = await sendAlert(`CaseDesk\n${lines.join('\n')}`);
     const ids = { id: { in: claimed.map((alert) => alert.id) } };
     if (sent)

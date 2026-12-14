@@ -45,6 +45,44 @@ const chainHash = (
     )
     .digest('hex');
 
+/** An audit event as stored (and as written to the Drive copies). */
+export interface StoredAuditEvent {
+  id: string;
+  ticketId: string | null;
+  eventType: string;
+  metadata: unknown;
+  hash: string;
+  previousHash: string | null;
+  createdAt: Date;
+}
+
+/**
+ * Checks one event against the hash of the event before it. Returns null when it
+ * is intact, 'link-only' (LINK_ONLY) for old events whose contents can't be
+ * re-hashed (only the link was checked), or what is wrong.
+ */
+export function checkEvent(
+  previousHash: string | null,
+  event: StoredAuditEvent,
+): string | null {
+  if (event.previousHash !== previousHash)
+    return 'previousHash does not match the prior event';
+  const metadata = (event.metadata ?? {}) as Record<string, unknown>;
+  if (metadata._v !== HASH_VERSION) return 'link-only';
+  const actor = typeof metadata.actor === 'string' ? metadata.actor : '';
+  const expected = chainHash(
+    previousHash,
+    actor,
+    event.eventType,
+    metadata,
+    event.ticketId,
+    event.createdAt,
+  );
+  return expected === event.hash
+    ? null
+    : 'hash does not match the event contents';
+}
+
 /**
  * The tamper-evident audit log: every event's hash covers the previous event's
  * hash, so editing or deleting a past event breaks the chain from that point on.
@@ -94,7 +132,14 @@ export class AuditService {
         actorId: actorUser?.id ?? null,
         eventType: type,
         metadata: payload as Prisma.InputJsonValue,
-        hash: chainHash(previous?.hash ?? null, actor, type, payload, ticketId, createdAt),
+        hash: chainHash(
+          previous?.hash ?? null,
+          actor,
+          type,
+          payload,
+          ticketId,
+          createdAt,
+        ),
         previousHash: previous?.hash ?? null,
         createdAt,
       },
@@ -128,6 +173,8 @@ export class AuditService {
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           select: { hash: true, createdAt: true },
         });
+        // The table is append-only; this transaction alone may delete from it.
+        await tx.$executeRaw`SELECT set_config('casedesk.audit_purge', 'on', true)`;
         await tx.auditEvent.deleteMany({ where });
         await tx.auditCheckpoint.create({
           data: {
@@ -204,35 +251,16 @@ export class AuditService {
       });
       if (!page.length) break;
       for (const event of page) {
-        if (event.previousHash !== previousHash)
+        const result = checkEvent(previousHash, event);
+        if (result === 'link-only') linkOnly++;
+        else if (result)
           return {
             checked,
             linkOnly,
             purgedThrough,
             brokenAt: event.id,
-            reason: 'previousHash does not match the prior event',
+            reason: result,
           };
-        const metadata = (event.metadata ?? {}) as Record<string, unknown>;
-        if (metadata._v === HASH_VERSION) {
-          const actor =
-            typeof metadata.actor === 'string' ? metadata.actor : '';
-          const expected = chainHash(
-            previousHash,
-            actor,
-            event.eventType,
-            metadata,
-            event.ticketId,
-            event.createdAt,
-          );
-          if (expected !== event.hash)
-            return {
-              checked,
-              linkOnly,
-              purgedThrough,
-              brokenAt: event.id,
-              reason: 'hash does not match the event contents',
-            };
-        } else linkOnly++;
         previousHash = event.hash;
         checked++;
       }

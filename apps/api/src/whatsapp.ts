@@ -50,7 +50,7 @@ export interface StatusUpdate {
   error?: string;
 }
 
-type Obj = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+type Obj = Record<string, any>;
 
 /** Pulls messages and delivery statuses for our phone number out of a webhook body. */
 export function parseWebhook(
@@ -60,7 +60,8 @@ export function parseWebhook(
   const messages: InboundMessage[] = [];
   const statuses: StatusUpdate[] = [];
   const body = (payload ?? {}) as Obj;
-  if (body.object !== 'whatsapp_business_account') return { messages, statuses };
+  if (body.object !== 'whatsapp_business_account')
+    return { messages, statuses };
   for (const entry of asArray(body.entry)) {
     for (const change of asArray(entry?.changes)) {
       const value = (change?.value ?? {}) as Obj;
@@ -71,7 +72,10 @@ export function parseWebhook(
       )
         continue;
       for (const message of asArray(value.messages)) {
-        if (typeof message?.id !== 'string' || typeof message?.from !== 'string')
+        if (
+          typeof message?.id !== 'string' ||
+          typeof message?.from !== 'string'
+        )
           continue;
         const parsed: InboundMessage = {
           id: message.id,
@@ -82,7 +86,8 @@ export function parseWebhook(
         if (message.type === 'button') parsed.text = message.button?.text;
         if (message.type === 'interactive') {
           const reply =
-            message.interactive?.list_reply ?? message.interactive?.button_reply;
+            message.interactive?.list_reply ??
+            message.interactive?.button_reply;
           parsed.replyId = reply?.id;
           parsed.text = reply?.title;
         }
@@ -170,14 +175,19 @@ export class MetaError extends Error {
   }
   get permanent() {
     // 429 and Meta's throttling codes are worth retrying; other 4xx are not.
-    if (this.status === 429 || [4, 80007, 130429, 131048, 131056].includes(this.code ?? -1))
+    if (
+      this.status === 429 ||
+      [4, 80007, 130429, 131048, 131056].includes(this.code ?? -1)
+    )
       return false;
     return this.status >= 400 && this.status < 500;
   }
 }
 
 /** Builds the Graph API message body for text and interactive-list messages. */
-export function textMessage(payload: Extract<OutboundPayload, { kind: 'text' }>) {
+export function textMessage(
+  payload: Extract<OutboundPayload, { kind: 'text' }>,
+) {
   const to = payload.to.replace(/\D/g, '');
   const options = payload.interactive?.options ?? [];
   if (payload.interactive?.type === 'list' && options.length) {
@@ -292,7 +302,9 @@ export function parseTemplates(data: unknown): WhatsAppTemplate[] {
             text: caption,
             url,
           });
-      } else if (!['QUICK_REPLY', 'PHONE_NUMBER'].includes(button?.type as string))
+      } else if (
+        !['QUICK_REPLY', 'PHONE_NUMBER'].includes(button?.type as string)
+      )
         problems.push(
           `${String(button?.type).toLowerCase().replace(/_/g, ' ')} button`,
         );
@@ -472,7 +484,8 @@ export class MetaClient {
       body: JSON.stringify(message),
     });
     const id = (body.messages as Obj[] | undefined)?.[0]?.id;
-    if (typeof id !== 'string') throw new MetaError('Meta returned no message id', 502);
+    if (typeof id !== 'string')
+      throw new MetaError('Meta returned no message id', 502);
     return id;
   }
 
@@ -489,9 +502,7 @@ export class MetaClient {
         block_users: [{ user: phone.replace(/\D/g, '') }],
       }),
     });
-    const failed = asArray(
-      (body.block_users as Obj | undefined)?.failed_users,
-    ) as Obj[];
+    const failed = asArray((body.block_users as Obj | undefined)?.failed_users);
     if (failed.length) {
       const detail = asArray(failed[0].errors)[0] as Obj | undefined;
       throw new MetaError(
@@ -527,7 +538,11 @@ export class MetaClient {
     const form = new FormData();
     form.append('messaging_product', 'whatsapp');
     form.append('type', mimeType);
-    form.append('file', new Blob([new Uint8Array(file)], { type: mimeType }), filename);
+    form.append(
+      'file',
+      new Blob([new Uint8Array(file)], { type: mimeType }),
+      filename,
+    );
     const body = await this.call(`${this.phoneNumberId}/media`, {
       method: 'POST',
       body: form,
@@ -536,17 +551,26 @@ export class MetaClient {
   }
 
   /** Downloads an inbound media file by its Meta media id. */
-  async downloadMedia(mediaId: string): Promise<{ body: Buffer; mimeType: string }> {
+  async downloadMedia(
+    mediaId: string,
+  ): Promise<{ body: Buffer; mimeType: string }> {
     const meta = await this.call(mediaId, { method: 'GET' });
     const response = await this.fetchImpl(String(meta.url), {
       headers: { authorization: `Bearer ${this.accessToken}` },
       signal: AbortSignal.timeout(60000),
     });
     if (!response.ok)
-      throw new MetaError(`Media download failed: ${response.status}`, response.status);
+      throw new MetaError(
+        `Media download failed: ${response.status}`,
+        response.status,
+      );
     return {
       body: Buffer.from(await response.arrayBuffer()),
-      mimeType: String(meta.mime_type ?? response.headers.get('content-type') ?? 'application/octet-stream'),
+      mimeType: String(
+        meta.mime_type ??
+          response.headers.get('content-type') ??
+          'application/octet-stream',
+      ),
     };
   }
 }

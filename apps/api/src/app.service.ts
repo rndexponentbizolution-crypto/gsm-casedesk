@@ -93,7 +93,9 @@ const ticketInclude = {
 type AuditRecord = Prisma.AuditEventGetPayload<{ include: { actor: true } }>;
 // Audit events are loaded separately: AuditEvent.ticketId is not a relation,
 // because audit events outlive tickets deleted by the retention job.
-type TicketRecord = Prisma.TicketGetPayload<{ include: typeof ticketInclude }> & {
+type TicketRecord = Prisma.TicketGetPayload<{
+  include: typeof ticketInclude;
+}> & {
   auditEvents: AuditRecord[];
 };
 
@@ -243,7 +245,10 @@ export interface StoredFile {
 }
 
 /** Files staff may send, and the WhatsApp message type each goes out as. */
-export const SENDABLE_MEDIA: Record<string, 'image' | 'document' | 'audio' | 'video'> = {
+export const SENDABLE_MEDIA: Record<
+  string,
+  'image' | 'document' | 'audio' | 'video'
+> = {
   'image/jpeg': 'image',
   'image/png': 'image',
   'application/pdf': 'document',
@@ -280,9 +285,7 @@ export const mediaKind = (mimeType: string) =>
   (/^(image|audio|video)\//.exec(mimeType)?.[1] || 'document');
 
 const asDetails = (value: Prisma.JsonValue | null): CaseDetails =>
-  value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as CaseDetails)
-    : {};
+  value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 
 const addTags = (current: string[], ...next: string[]) => [
   ...new Set([...current, ...next]),
@@ -518,9 +521,7 @@ export class AppService {
     });
   }
 
-  private async visible(actor: Access,
-    extra: Prisma.TicketWhereInput = {},
-  ) {
+  private async visible(actor: Access, extra: Prisma.TicketWhereInput = {}) {
     const user = actor.id;
     const records = await this.prisma.ticket.findMany({
       where: { AND: [this.visibilityWhere(actor), extra] },
@@ -1053,7 +1054,7 @@ export class AppService {
         details: {
           ...details,
           msisdn: details.msisdn ?? msisdn ?? undefined,
-        } as Prisma.InputJsonValue,
+        },
       },
     });
     await this.recordStatus(
@@ -1131,7 +1132,7 @@ export class AppService {
           ...asDetails(ticket.details),
           resolved: false,
           executedAt: now.toISOString(),
-        } as Prisma.InputJsonValue,
+        },
       },
     });
     await this.recordStatus(
@@ -1238,8 +1239,12 @@ export class AppService {
       scanStatus: scan.status,
     };
     if (scan.status === 'INFECTED') return stored;
-    stored.storageKey = `attachments/${new Date().toISOString().slice(0, 10)}/${randomUUID()}`;
-    await this.storage.put(stored.storageKey, buffer, mimeType);
+    stored.storageKey = await this.storage.put(
+      `attachments/${new Date().toISOString().slice(0, 10)}/${randomUUID()}`,
+      buffer,
+      mimeType,
+      safeName,
+    );
     return stored;
   }
 
@@ -1380,9 +1385,7 @@ export class AppService {
             body.text ??
             `[${(body.mediaType ?? 'media').toUpperCase()} ATTACHMENT]`,
           mediaType: body.mediaType,
-          interactive: body.replyId
-            ? ({ replyId: body.replyId } as Prisma.InputJsonValue)
-            : undefined,
+          interactive: body.replyId ? { replyId: body.replyId } : undefined,
           state: 'DELIVERED',
           isSimulated: simulated,
           createdAt: now,
@@ -1586,7 +1589,8 @@ export class AppService {
     );
   }
 
-  async reply(actor: Access,
+  async reply(
+    actor: Access,
     id: string,
     text?: string,
     templateId?: string,
@@ -1693,58 +1697,63 @@ export class AppService {
     const file = wanted
       ? { ...(await this.acceptFile(id, user, upload!)), mediaType: wanted }
       : undefined;
-    await this.prisma.$transaction(async (tx) => {
-      await this.audits.lock(tx);
-      const ticket = await this.reload(tx, actor, id);
-      this.expectOpen(ticket);
-      const now = new Date();
-      const { conversationId } = await tx.ticket.findUniqueOrThrow({
-        where: { id },
-        select: { conversationId: true },
-      });
-      const message = await this.createOutbound(tx, {
-        ticketId: id,
-        conversationId,
-        body: renderTemplate(template, values),
-        sender: user,
-        createdAt: now,
-        whatsappTemplate: { template, values },
-        file,
-      });
-      const status: TicketStatus =
-        ticket.status === 'ASSIGNED' ? 'IN_PROGRESS' : ticket.status;
-      await tx.ticket.update({
-        where: { id },
-        data: {
+    await this.prisma
+      .$transaction(async (tx) => {
+        await this.audits.lock(tx);
+        const ticket = await this.reload(tx, actor, id);
+        this.expectOpen(ticket);
+        const now = new Date();
+        const { conversationId } = await tx.ticket.findUniqueOrThrow({
+          where: { id },
+          select: { conversationId: true },
+        });
+        const message = await this.createOutbound(tx, {
+          ticketId: id,
+          conversationId,
+          body: renderTemplate(template, values),
+          sender: user,
+          createdAt: now,
+          whatsappTemplate: { template, values },
+          file,
+        });
+        const status: TicketStatus =
+          ticket.status === 'ASSIGNED' ? 'IN_PROGRESS' : ticket.status;
+        await tx.ticket.update({
+          where: { id },
+          data: {
+            status,
+            lastMessageAt: now,
+            firstResponseAt: ticket.firstResponseAt ? undefined : now,
+            acknowledgedAt: ticket.acknowledgedAt ? undefined : now,
+          },
+        });
+        await this.recordStatus(
+          tx,
+          id,
+          ticket.status,
           status,
-          lastMessageAt: now,
-          firstResponseAt: ticket.firstResponseAt ? undefined : now,
-          acknowledgedAt: ticket.acknowledgedAt ? undefined : now,
-        },
-      });
-      await this.recordStatus(
-        tx,
-        id,
-        ticket.status,
-        status,
-        user,
-        'First reply',
-      );
-      await this.audits.record(tx, id, user, 'TEMPLATE_SUBMITTED', {
-        messageId: message.id,
-        template: template.name,
-        language: template.language,
-        simulated: !this.live,
-      });
-      await this.audits.record(
-        tx,
-        id,
-        user,
-        this.live ? 'MESSAGE_QUEUED' : 'MESSAGE_SENT',
-        { provider: this.live ? 'meta' : 'simulation', messageId: message.id },
-      );
-      await this.closeConversationIfDone(tx, conversationId, status);
-    }, TX_OPTIONS).catch((error) => this.discard(error, file));
+          user,
+          'First reply',
+        );
+        await this.audits.record(tx, id, user, 'TEMPLATE_SUBMITTED', {
+          messageId: message.id,
+          template: template.name,
+          language: template.language,
+          simulated: !this.live,
+        });
+        await this.audits.record(
+          tx,
+          id,
+          user,
+          this.live ? 'MESSAGE_QUEUED' : 'MESSAGE_SENT',
+          {
+            provider: this.live ? 'meta' : 'simulation',
+            messageId: message.id,
+          },
+        );
+        await this.closeConversationIfDone(tx, conversationId, status);
+      }, TX_OPTIONS)
+      .catch((error) => this.discard(error, file));
     return this.toDto((await this.loadTicket(id))!);
   }
 
@@ -1789,7 +1798,8 @@ export class AppService {
   }
 
   /** Staff send a file (with an optional caption) to the field agent. */
-  async sendMedia(actor: Access,
+  async sendMedia(
+    actor: Access,
     id: string,
     file: UploadedMedia | undefined,
     caption?: string,
@@ -1797,7 +1807,8 @@ export class AppService {
     const user = actor.id;
     requirePermission(actor, 'tickets.reply');
     const ticket = await this.loadAuthorised(actor, id);
-    if (!file?.buffer?.length) throw new BadRequestException('A file is required');
+    if (!file?.buffer?.length)
+      throw new BadRequestException('A file is required');
     if (CLOSED_STATES.includes(ticket.status))
       throw new BadRequestException('Reopen the case before replying');
     await this.requireServiceWindow(id, ticket.agent.name);
@@ -1808,50 +1819,59 @@ export class AppService {
       );
     const stored = await this.acceptFile(id, user, file);
     const text = caption?.trim().slice(0, 1024) ?? '';
-    await this.prisma.$transaction(async (tx) => {
-      await this.audits.lock(tx);
-      const ticket = await this.reload(tx, actor, id);
-      this.expectOpen(ticket);
-      const now = new Date();
-      const { conversationId } = await tx.ticket.findUniqueOrThrow({
-        where: { id },
-        select: { conversationId: true },
-      });
-      const message = await this.createOutbound(tx, {
-        ticketId: id,
-        conversationId,
-        body: text,
-        sender: user,
-        createdAt: now,
-        file: { ...stored, mediaType },
-      });
-      const status: TicketStatus =
-        ticket.status === 'ASSIGNED' ? 'IN_PROGRESS' : ticket.status;
-      await tx.ticket.update({
-        where: { id },
-        data: {
+    await this.prisma
+      .$transaction(async (tx) => {
+        await this.audits.lock(tx);
+        const ticket = await this.reload(tx, actor, id);
+        this.expectOpen(ticket);
+        const now = new Date();
+        const { conversationId } = await tx.ticket.findUniqueOrThrow({
+          where: { id },
+          select: { conversationId: true },
+        });
+        const message = await this.createOutbound(tx, {
+          ticketId: id,
+          conversationId,
+          body: text,
+          sender: user,
+          createdAt: now,
+          file: { ...stored, mediaType },
+        });
+        const status: TicketStatus =
+          ticket.status === 'ASSIGNED' ? 'IN_PROGRESS' : ticket.status;
+        await tx.ticket.update({
+          where: { id },
+          data: {
+            status,
+            lastMessageAt: now,
+            firstResponseAt: ticket.firstResponseAt ? undefined : now,
+            acknowledgedAt: ticket.acknowledgedAt ? undefined : now,
+          },
+        });
+        await this.recordStatus(
+          tx,
+          id,
+          ticket.status,
           status,
-          lastMessageAt: now,
-          firstResponseAt: ticket.firstResponseAt ? undefined : now,
-          acknowledgedAt: ticket.acknowledgedAt ? undefined : now,
-        },
-      });
-      await this.recordStatus(tx, id, ticket.status, status, user, 'First reply');
-      await this.audits.record(
-        tx,
-        id,
-        user,
-        this.live ? 'MEDIA_QUEUED' : 'MEDIA_SENT',
-        {
-          messageId: message.id,
-          name: stored.name,
-          mimeType: stored.mimeType,
-          size: stored.size,
-          scanStatus: stored.scanStatus,
-        },
-      );
-      await this.closeConversationIfDone(tx, conversationId, status);
-    }, TX_OPTIONS).catch((error) => this.discard(error, stored));
+          user,
+          'First reply',
+        );
+        await this.audits.record(
+          tx,
+          id,
+          user,
+          this.live ? 'MEDIA_QUEUED' : 'MEDIA_SENT',
+          {
+            messageId: message.id,
+            name: stored.name,
+            mimeType: stored.mimeType,
+            size: stored.size,
+            scanStatus: stored.scanStatus,
+          },
+        );
+        await this.closeConversationIfDone(tx, conversationId, status);
+      }, TX_OPTIONS)
+      .catch((error) => this.discard(error, stored));
     return this.toDto((await this.loadTicket(id))!);
   }
 
@@ -2003,9 +2023,15 @@ export class AppService {
     expected: CaseExpectation = {},
   ) {
     const same = (a: unknown, b: unknown) => (a ?? '') === (b ?? '');
-    const check = (label: string, seen: unknown, now: unknown, next: unknown) => {
+    const check = (
+      label: string,
+      seen: unknown,
+      now: unknown,
+      next: unknown,
+    ) => {
       if (same(now, seen) || same(now, next)) return;
-      const shown = typeof now === 'string' || typeof now === 'number' ? now : '';
+      const shown =
+        typeof now === 'string' || typeof now === 'number' ? now : '';
       throw new ConflictException(
         shown === ''
           ? `${label} was just cleared by someone else. Your change was not saved.`
@@ -2033,7 +2059,8 @@ export class AppService {
   }
 
   /** Update casework: query type, log fields, validation/verification checklists. */
-  async updateCase(actor: Access,
+  async updateCase(
+    actor: Access,
     id: string,
     patch: {
       queryType?: string;
@@ -2090,7 +2117,7 @@ export class AppService {
       );
       changes[key] = flags;
     }
-    const queryType = patch.queryType as QueryTypeKey | undefined;
+    const queryType = patch.queryType;
     await this.prisma.$transaction(async (tx) => {
       await this.audits.lock(tx);
       const ticket = await this.reload(tx, actor, id);
@@ -2438,7 +2465,9 @@ const csvSafe = (value: string) =>
 export function toCsv(rows: string[][]) {
   return rows
     .map((row) =>
-      row.map((value) => `"${csvSafe(String(value)).replaceAll('"', '""')}"`).join(','),
+      row
+        .map((value) => `"${csvSafe(String(value)).replaceAll('"', '""')}"`)
+        .join(','),
     )
     .join('\n');
 }

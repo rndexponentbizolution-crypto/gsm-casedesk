@@ -88,7 +88,10 @@ export class AdminController {
   }
 
   @Post('field-agents')
-  createFieldAgent(@CurrentActor() actor: Actor, @Body() body: FieldAgentInput) {
+  createFieldAgent(
+    @CurrentActor() actor: Actor,
+    @Body() body: FieldAgentInput,
+  ) {
     return this.admin.createFieldAgent(actor, body ?? {});
   }
 

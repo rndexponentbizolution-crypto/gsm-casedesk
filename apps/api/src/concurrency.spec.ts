@@ -14,6 +14,7 @@ import {
   RUTH,
   seedFixtures,
   SUP,
+  unlockAudit,
 } from './test-fixtures.jest';
 
 assertTestDatabase();
@@ -44,6 +45,7 @@ describe('ticket lists and simultaneous edits', () => {
 
   const wipe = () =>
     prisma.$transaction([
+      unlockAudit(prisma),
       prisma.auditEvent.deleteMany(),
       prisma.ticketStatusHistory.deleteMany(),
       prisma.ticketAssignment.deleteMany(),
@@ -87,7 +89,9 @@ describe('ticket lists and simultaneous edits', () => {
         app.updateCase(SUP, id, { details: { region: 'Lusaka' } }),
         app.updateCase(SUP, id, { details: { balanceZmw: 10 } }),
         app.updateCase(SUP, id, { details: { validation: { msisdn: true } } }),
-        app.updateCase(SUP, id, { details: { validation: { nrcFront: true } } }),
+        app.updateCase(SUP, id, {
+          details: { validation: { nrcFront: true } },
+        }),
         app.reply(SUP, id, 'One moment'),
       ]);
       expect(await details(id)).toMatchObject({
@@ -231,9 +235,9 @@ describe('ticket lists and simultaneous edits', () => {
       expect(await found('gsm-900007')).toBe(1);
       expect(await found('test field agent one')).toBe(120);
       expect(await found('100%')).toBe(0);
-      expect(
-        (await app.closedTickets(SUP, { type: 'PIN_RESET' })).total,
-      ).toBe(1);
+      expect((await app.closedTickets(SUP, { type: 'PIN_RESET' })).total).toBe(
+        1,
+      );
       await expect(
         app.closedTickets(SUP, { cursor: 'nonsense' }),
       ).rejects.toThrow('Unknown page');
@@ -271,7 +275,9 @@ describe('ticket lists and simultaneous edits', () => {
         outboundMessages: 1,
         casesByRegion: { Lusaka: 1, Copperbelt: 1 },
       });
-      const today = new Date(Date.now() + 2 * 3600_000).toISOString().slice(0, 10);
+      const today = new Date(Date.now() + 2 * 3600_000)
+        .toISOString()
+        .slice(0, 10);
       expect(report.inboundByDate).toEqual({ [today]: 6 });
       const owner = (await app.ticket(SUP, b))!.assignedUserId;
       const actor = owner === AGENT_1.id ? AGENT_1 : AGENT_2;

@@ -127,6 +127,8 @@ model Ticket {
   outcome     String?
   /// Casework: log fields, validation/verification checklists, escalation details
   details     Json?
+  /// Google Drive folder holding this ticket's files (Drive storage only)
+  driveFolderId String?
   firstResponseAt DateTime?
   resolvedAt  DateTime?
   closedAt    DateTime?
@@ -204,9 +206,12 @@ model Attachment {
   mimeType  String
   size      Int
   scanStatus String @default("PENDING")
+  /// When the Drive filing worker moved the file into its ticket's folder (Drive only)
+  filedAt   DateTime?
   createdAt DateTime @default(now())
 
   @@index([messageId])
+  @@index([filedAt])
 }
 
 /// One inbound WhatsApp message from Meta's webhook, stored before processing.
@@ -278,6 +283,26 @@ model AuditCheckpoint {
   createdAt     DateTime @default(now())
 
   @@index([purgedThrough])
+}
+
+/// One copy of new audit events written to Google Drive (src/audit-export.ts).
+/// Like AuditEvent and AuditCheckpoint, rows can never be changed or deleted.
+model AuditExport {
+  id               String   @id @default(uuid())
+  /// The first and last events in the copy; the next copy starts after the last.
+  firstCreatedAt   DateTime
+  throughCreatedAt DateTime
+  throughId        String
+  count            Int
+  /// hash of the last event, which the next copy's first event links to
+  lastHash         String
+  /// SHA-256 of the file as uploaded, to show the Drive copy is unaltered
+  sha256           String
+  driveFileId      String
+  fileName         String
+  createdAt        DateTime @default(now())
+
+  @@index([throughCreatedAt])
 }
 
 /// An escalation email waiting for (or done with) sending; see src/email.ts.
